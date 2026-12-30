@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use spur_core::topology::{wants_locality, NamedTopology, Topology, TopologyTree};
+use spur_core::topology::{wants_locality, BlockTopology, NamedTopology, Topology, TopologyTree};
 
 /// No switch subtree of an enforced tree can hold the job's nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +32,336 @@ pub fn enforced_tree(
 /// Whether the job asks for a maximum leaf-switch count (`--switches`).
 pub fn requests_switches(job: &spur_core::job::Job) -> bool {
     job.spec.switches.is_some()
+}
+
+/// The block topology placement must stay inside, or `None` when `named` is
+/// not an enforced block topology. `TopoOptional` does not apply: Slurm's
+/// block plugin ignores it.
+pub fn enforced_blocks(named: &NamedTopology) -> Option<&BlockTopology> {
+    if !named.enforced {
+        return None;
+    }
+    match &named.topology {
+        Topology::Block(blocks) => Some(blocks),
+        Topology::Tree(_) | Topology::Flat => None,
+    }
+}
+
+/// Place a job inside one block of an enforced block topology, as Slurm's
+/// topology/block does.
+///
+/// The job uses the smallest `block_sizes` level that can hold it; a level is
+/// made of aligned runs of consecutive base blocks in declaration order. A job
+/// larger than the biggest level may use the whole topology. Either way it
+/// spans at most its size over the next smaller level's size (rounded up) of
+/// those smaller blocks, as Slurm limits it. Among blocks that
+/// can hold the job, the earliest start wins, then the fewest available nodes
+/// (best fit). Inside the block, base blocks are drawn so the job spans as few
+/// lower-level blocks and base blocks as it can. Nodes in no base block are
+/// never used, and nodes `required` by an additive node list must all fall in
+/// the chosen block. Returns exactly the chosen nodes, required ones first.
+pub fn place_in_blocks<'a, T>(
+    candidates: Vec<(T, DateTime<Utc>)>,
+    needed_nodes: usize,
+    blocks: &BlockTopology,
+    required: impl Fn(&T) -> bool,
+    name_of: impl Fn(&T) -> &'a str,
+) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
+    let search = BlockSearch::new(&candidates, needed_nodes, blocks, required, name_of)?;
+    let times = search.distinct_starts();
+    // Fit only improves as more nodes become free, so the first start a block
+    // can hold the job is found by bisection.
+    let first = times.partition_point(|&time| search.group_at(time).is_none());
+    let (group, available) = times
+        .get(first)
+        .and_then(|&time| search.group_at(time))
+        .ok_or(TopologyUnplaced)?;
+    let picked = search.levels.pick_in_group(
+        group,
+        &available,
+        &search.required_ids,
+        &search.bblock_of,
+        needed_nodes,
+    );
+    let picked: BTreeSet<usize> = picked.into_iter().collect();
+    let (mut first, mut rest): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| picked.contains(i))
+        .partition(|(i, _)| search.required_ids.contains(i));
+    first.append(&mut rest);
+    Ok(first.into_iter().map(|(_, candidate)| candidate).collect())
+}
+
+/// One job's block placement inputs, indexed like its candidates.
+struct BlockSearch {
+    /// Base block of each candidate, `None` outside every block.
+    bblock_of: Vec<Option<usize>>,
+    starts: Vec<DateTime<Utc>>,
+    required_ids: BTreeSet<usize>,
+    required_ready: Option<DateTime<Utc>>,
+    levels: BlockLevels,
+    needed: usize,
+    block_count: usize,
+}
+
+impl BlockSearch {
+    fn new<'a, T>(
+        candidates: &[(T, DateTime<Utc>)],
+        needed: usize,
+        blocks: &BlockTopology,
+        required: impl Fn(&T) -> bool,
+        name_of: impl Fn(&T) -> &'a str,
+    ) -> Result<Self, TopologyUnplaced> {
+        let index: HashMap<&str, usize> = blocks
+            .order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let bblock_of: Vec<Option<usize>> = candidates
+            .iter()
+            .map(|(item, _)| {
+                blocks
+                    .tree
+                    .node_switch
+                    .get(name_of(item))
+                    .and_then(|block| index.get(block.as_str()).copied())
+            })
+            .collect();
+        let required_ids: BTreeSet<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (item, _))| required(item))
+            .map(|(i, _)| i)
+            .collect();
+        if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed {
+            return Err(TopologyUnplaced);
+        }
+        let starts: Vec<DateTime<Utc>> = candidates.iter().map(|(_, start)| *start).collect();
+        Ok(Self {
+            required_ready: required_ids.iter().map(|&i| starts[i]).max(),
+            levels: BlockLevels::new(blocks, needed),
+            block_count: blocks.order.len(),
+            bblock_of,
+            starts,
+            required_ids,
+            needed,
+        })
+    }
+
+    /// Start times of block nodes, ascending and distinct.
+    fn distinct_starts(&self) -> Vec<DateTime<Utc>> {
+        let mut times: Vec<DateTime<Utc>> = self
+            .bblock_of
+            .iter()
+            .zip(&self.starts)
+            .filter(|(block, _)| block.is_some())
+            .map(|(_, start)| *start)
+            .collect();
+        times.sort();
+        times.dedup();
+        times
+    }
+
+    /// The block that holds the job with the nodes free by `time`, and those
+    /// nodes per base block.
+    fn group_at(&self, time: DateTime<Utc>) -> Option<(usize, Vec<Vec<usize>>)> {
+        if self.required_ready.is_some_and(|ready| ready > time) {
+            return None;
+        }
+        let mut available: Vec<Vec<usize>> = vec![Vec::new(); self.block_count];
+        for (i, block) in self.bblock_of.iter().enumerate() {
+            if let Some(block) = block.filter(|_| self.starts[i] <= time) {
+                available[block].push(i);
+            }
+        }
+        let group =
+            self.levels
+                .best_group(&available, &self.required_ids, &self.bblock_of, self.needed)?;
+        Some((group, available))
+    }
+}
+
+/// The block level a job of a given size uses, in base blocks per block.
+struct BlockLevels {
+    /// Base blocks per block at the chosen level.
+    group: usize,
+    /// Base blocks per block one enforced level below, to keep the job on as
+    /// few of those as possible.
+    lower: usize,
+    /// Most of those lower blocks the job may span: its size over theirs,
+    /// rounded up, as Slurm limits it. This also binds a job past the largest
+    /// level, which otherwise may use the whole topology.
+    max_lower: usize,
+}
+
+impl BlockLevels {
+    /// Levels come from `BlockTopology::level_units`, the same ones
+    /// `scontrol show topology` prints as aggregated blocks.
+    fn new(blocks: &BlockTopology, needed: usize) -> Self {
+        let base = blocks.block_sizes.first().copied().unwrap_or(1).max(1);
+        let units = blocks.level_units();
+        let needed_units = needed.div_ceil(base).max(1).next_power_of_two();
+        let group = units
+            .iter()
+            .copied()
+            .filter(|&u| u >= needed_units)
+            .min()
+            .unwrap_or(blocks.order.len().max(1));
+        let lower = units
+            .iter()
+            .copied()
+            .filter(|&u| u < group)
+            .max()
+            .unwrap_or(1);
+        let max_lower = needed.div_ceil(lower * base).max(1);
+        Self {
+            group,
+            lower,
+            max_lower,
+        }
+    }
+
+    /// Available nodes in each lower block of the block starting at `start`,
+    /// keyed by the lower block's first base block.
+    fn lower_counts(&self, start: usize, available: &[Vec<usize>]) -> Vec<(usize, usize)> {
+        let end = (start + self.group).min(available.len());
+        (start..end)
+            .step_by(self.lower)
+            .map(|lower| {
+                let stop = (lower + self.lower).min(end);
+                (lower, available[lower..stop].iter().map(Vec::len).sum())
+            })
+            .collect()
+    }
+
+    /// Whether the block starting at `start` holds the job within `max_lower`
+    /// of its lower blocks: those with required nodes, then the fullest.
+    /// `None` when the required nodes alone span too many, which no later
+    /// start changes.
+    fn fits_within_lower_limit(
+        &self,
+        start: usize,
+        available: &[Vec<usize>],
+        forced: &BTreeSet<usize>,
+        needed: usize,
+    ) -> Option<bool> {
+        let lower_of = |b: usize| start + (b - start) / self.lower * self.lower;
+        let forced_lowers: BTreeSet<usize> = forced.iter().map(|&b| lower_of(b)).collect();
+        if forced_lowers.len() > self.max_lower {
+            return None;
+        }
+        let (mut forced_counts, mut rest): (Vec<_>, Vec<_>) = self
+            .lower_counts(start, available)
+            .into_iter()
+            .partition(|(lower, _)| forced_lowers.contains(lower));
+        rest.sort_unstable_by_key(|&(_, count)| std::cmp::Reverse(count));
+        forced_counts.extend(rest.into_iter().take(self.max_lower - forced_lowers.len()));
+        Some(forced_counts.iter().map(|(_, count)| count).sum::<usize>() >= needed)
+    }
+
+    /// The block (first base block index) that can hold the job with the
+    /// fewest available nodes, required nodes included.
+    fn best_group(
+        &self,
+        available: &[Vec<usize>],
+        required: &BTreeSet<usize>,
+        bblock_of: &[Option<usize>],
+        needed: usize,
+    ) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for start in (0..available.len()).step_by(self.group) {
+            let range = start..(start + self.group).min(available.len());
+            if !required
+                .iter()
+                .all(|&i| bblock_of[i].is_some_and(|b| range.contains(&b)))
+            {
+                continue;
+            }
+            let forced: BTreeSet<usize> = required.iter().filter_map(|&i| bblock_of[i]).collect();
+            if self.fits_within_lower_limit(start, available, &forced, needed) != Some(true) {
+                continue;
+            }
+            let total: usize = available[range].iter().map(Vec::len).sum();
+            if total >= needed && best.is_none_or(|(held, _)| total < held) {
+                best = Some((total, start));
+            }
+        }
+        best.map(|(_, start)| start)
+    }
+
+    fn pick_in_group(
+        &self,
+        group: usize,
+        available: &[Vec<usize>],
+        required: &BTreeSet<usize>,
+        bblock_of: &[Option<usize>],
+        needed: usize,
+    ) -> Vec<usize> {
+        let end = (group + self.group).min(available.len());
+        let forced: BTreeSet<usize> = required.iter().filter_map(|&i| bblock_of[i]).collect();
+        let mut picked: Vec<usize> = required.iter().copied().collect();
+        let lowers = self.lower_counts(group, available);
+        let forced_lowers: BTreeSet<usize> = forced
+            .iter()
+            .map(|&b| group + (b - group) / self.lower * self.lower)
+            .collect();
+        let chosen_lowers = fewest_units(&lowers, &forced_lowers, needed);
+        let bblocks: Vec<(usize, usize)> = chosen_lowers
+            .iter()
+            .flat_map(|&start| start..(start + self.lower).min(end))
+            .map(|b| (b, available[b].len()))
+            .collect();
+        for b in fewest_units(&bblocks, &forced, needed) {
+            for &i in &available[b] {
+                if picked.len() == needed {
+                    return picked;
+                }
+                if !required.contains(&i) {
+                    picked.push(i);
+                }
+            }
+        }
+        picked
+    }
+}
+
+/// Units (id, available nodes) to cover `needed` with as few as possible, as
+/// Slurm chooses them: forced units first, then the smallest unit that alone
+/// covers what remains, else the largest.
+fn fewest_units(units: &[(usize, usize)], forced: &BTreeSet<usize>, needed: usize) -> Vec<usize> {
+    let mut chosen: Vec<usize> = forced.iter().copied().collect();
+    let mut remaining = needed.saturating_sub(
+        units
+            .iter()
+            .filter(|(id, _)| forced.contains(id))
+            .map(|(_, count)| count)
+            .sum(),
+    );
+    let mut rest: Vec<(usize, usize)> = units
+        .iter()
+        .copied()
+        .filter(|(id, count)| !forced.contains(id) && *count > 0)
+        .collect();
+    while remaining > 0 && !rest.is_empty() {
+        let pick = rest
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, count))| *count >= remaining)
+            .min_by_key(|(_, (id, count))| (*count, *id))
+            .or_else(|| {
+                rest.iter()
+                    .enumerate()
+                    .max_by_key(|(_, (id, count))| (*count, std::cmp::Reverse(*id)))
+            })
+            .map(|(pos, _)| pos);
+        let Some(pos) = pick else { break };
+        let (id, count) = rest.remove(pos);
+        chosen.push(id);
+        remaining = remaining.saturating_sub(count);
+    }
+    chosen
 }
 
 /// Place a multi-node job under one switch of an enforced tree, as Slurm's
@@ -745,6 +1075,372 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// b0 = n1-n4, b1 = n5-n8, b2 = n9-n12, b3 = n13-n16.
+    fn four_blocks(sizes: &str) -> BlockTopology {
+        let file = spur_core::topology::TopologyFile::parse_conf(&format!(
+            "BlockName=b0 Nodes=n[1-4]\nBlockName=b1 Nodes=n[5-8]\n\
+             BlockName=b2 Nodes=n[9-12]\nBlockName=b3 Nodes=n[13-16]\nBlockSizes={sizes}\n"
+        ))
+        .expect("valid blocks");
+        match file.topologies.into_iter().next().map(|t| t.topology) {
+            Some(Topology::Block(blocks)) => blocks,
+            other => panic!("expected blocks, got {other:?}"),
+        }
+    }
+
+    fn free_except(busy: &[&str]) -> Vec<(&'static str, i64)> {
+        const NODES: [&str; 18] = [
+            "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11", "n12", "n13",
+            "n14", "n15", "n16", "u1", "u2",
+        ];
+        NODES
+            .into_iter()
+            .map(|n| (n, if busy.contains(&n) { 60 } else { 0 }))
+            .collect()
+    }
+
+    fn block_place(
+        candidates: &[(&'static str, i64)],
+        needed: usize,
+        blocks: &BlockTopology,
+        required: &[&str],
+    ) -> Result<Vec<(&'static str, i64)>, TopologyUnplaced> {
+        let candidates = candidates
+            .iter()
+            .map(|&(name, minutes)| (name, at(minutes)))
+            .collect();
+        place_in_blocks(candidates, needed, blocks, |n| required.contains(n), |n| *n).map(
+            |placed| {
+                placed
+                    .into_iter()
+                    .map(|(name, start)| (name, (start - at(0)).num_minutes()))
+                    .collect()
+            },
+        )
+    }
+
+    /// Reference for `place_in_blocks`: try every distinct start time in order.
+    fn place_in_blocks_by_scan<'a, T>(
+        candidates: Vec<(T, DateTime<Utc>)>,
+        needed_nodes: usize,
+        blocks: &BlockTopology,
+        required: impl Fn(&T) -> bool,
+        name_of: impl Fn(&T) -> &'a str,
+    ) -> Result<Vec<(T, DateTime<Utc>)>, TopologyUnplaced> {
+        let index: HashMap<&str, usize> = blocks
+            .order
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let bblock_of: Vec<Option<usize>> = candidates
+            .iter()
+            .map(|(item, _)| {
+                blocks
+                    .tree
+                    .node_switch
+                    .get(name_of(item))
+                    .and_then(|block| index.get(block.as_str()).copied())
+            })
+            .collect();
+        let required_ids: BTreeSet<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (item, _))| required(item))
+            .map(|(i, _)| i)
+            .collect();
+        if required_ids.iter().any(|&i| bblock_of[i].is_none()) || required_ids.len() > needed_nodes
+        {
+            return Err(TopologyUnplaced);
+        }
+        let levels = BlockLevels::new(blocks, needed_nodes);
+        let required_ready = required_ids.iter().map(|&i| candidates[i].1).max();
+        let mut times: Vec<DateTime<Utc>> = bblock_of
+            .iter()
+            .zip(&candidates)
+            .filter(|(block, _)| block.is_some())
+            .map(|(_, (_, start))| *start)
+            .collect();
+        times.sort();
+        times.dedup();
+        for time in times {
+            if required_ready.is_some_and(|ready| ready > time) {
+                continue;
+            }
+            let mut available: Vec<Vec<usize>> = vec![Vec::new(); blocks.order.len()];
+            for (i, block) in bblock_of.iter().enumerate() {
+                if let Some(block) = block.filter(|_| candidates[i].1 <= time) {
+                    available[block].push(i);
+                }
+            }
+            let Some(group) =
+                levels.best_group(&available, &required_ids, &bblock_of, needed_nodes)
+            else {
+                continue;
+            };
+            let picked =
+                levels.pick_in_group(group, &available, &required_ids, &bblock_of, needed_nodes);
+            let picked: BTreeSet<usize> = picked.into_iter().collect();
+            let (mut first, mut rest): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| picked.contains(i))
+                .partition(|(i, _)| required_ids.contains(i));
+            first.append(&mut rest);
+            return Ok(first.into_iter().map(|(_, candidate)| candidate).collect());
+        }
+        Err(TopologyUnplaced)
+    }
+
+    /// Seeded block topologies: 5 base blocks of 3 nodes (`n0`-`n14`, the
+    /// last level partial) under varied `block_sizes`, and nodes with a few
+    /// distinct starts, some required.
+    fn random_block_cases(
+        mut check: impl FnMut(&BlockTopology, &[(&str, DateTime<Utc>)], usize, &[&str]),
+    ) {
+        let names: Vec<String> = (0..16).map(|n| format!("n{n}")).collect();
+        let mut seed: u64 = 0xb10c;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % bound
+        };
+        for sizes in ["3", "3,6", "3,12", "3,6,12"] {
+            let conf: String = (0..5)
+                .map(|b| format!("BlockName=b{b} Nodes=n[{}-{}]\n", b * 3, b * 3 + 2))
+                .chain(std::iter::once(format!("BlockSizes={sizes}\n")))
+                .collect();
+            let file = spur_core::topology::TopologyFile::parse_conf(&conf).expect("valid blocks");
+            let Some(Topology::Block(blocks)) =
+                file.topologies.into_iter().next().map(|t| t.topology)
+            else {
+                panic!("expected blocks");
+            };
+            for _ in 0..400 {
+                let mut candidates: Vec<(&str, DateTime<Utc>)> = Vec::new();
+                for name in &names {
+                    if next(6) != 0 {
+                        candidates.push((name.as_str(), at(next(5) as i64 * 10)));
+                    }
+                }
+                candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                let mut required: Vec<&str> = Vec::new();
+                for _ in 0..next(3) {
+                    if !candidates.is_empty() {
+                        required.push(candidates[next(candidates.len())].0);
+                    }
+                }
+                let needed = 1 + next(12);
+                check(&blocks, &candidates, needed, &required);
+            }
+        }
+    }
+
+    fn name_of_str<'n>(name: &&'n str) -> &'n str {
+        name
+    }
+
+    #[test]
+    fn block_search_places_as_a_scan_of_every_start_would() {
+        random_block_cases(|blocks, candidates, needed, required| {
+            let is_required = |name: &&str| required.contains(name);
+            assert_eq!(
+                place_in_blocks(
+                    candidates.to_vec(),
+                    needed,
+                    blocks,
+                    is_required,
+                    name_of_str
+                ),
+                place_in_blocks_by_scan(
+                    candidates.to_vec(),
+                    needed,
+                    blocks,
+                    is_required,
+                    name_of_str
+                ),
+                "{candidates:?} needed {needed} required {required:?} sizes {:?}",
+                blocks.block_sizes
+            );
+        });
+    }
+
+    #[test]
+    fn block_fit_never_turns_off_as_time_passes() {
+        random_block_cases(|blocks, candidates, needed, required| {
+            let is_required = |name: &&str| required.contains(name);
+            let Ok(search) = BlockSearch::new(candidates, needed, blocks, is_required, name_of_str)
+            else {
+                return;
+            };
+            let fits: Vec<bool> = search
+                .distinct_starts()
+                .into_iter()
+                .map(|time| search.group_at(time).is_some())
+                .collect();
+            assert!(
+                fits.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{fits:?} for {candidates:?} needed {needed} required {required:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn block_job_fits_in_the_best_fitting_base_block() {
+        let blocks = four_blocks("4,8,16");
+        let placed = block_place(&free_except(&[]), 4, &blocks, &[]).unwrap();
+        assert_eq!(sorted(placed), ["n1", "n2", "n3", "n4"]);
+        let placed = block_place(&free_except(&["n8"]), 3, &blocks, &[]).unwrap();
+        assert_eq!(
+            sorted(placed),
+            ["n5", "n6", "n7"],
+            "fewest free nodes that fit"
+        );
+    }
+
+    #[test]
+    fn block_job_uses_the_smallest_level_and_never_splits_it() {
+        let blocks = four_blocks("4,8,16");
+        // Six nodes need the 8-node level: (b0,b1) or (b2,b3), never b1+b2.
+        let busy = ["n1", "n2"];
+        let placed = sorted(block_place(&free_except(&busy), 6, &blocks, &[]).unwrap());
+        assert_eq!(placed.len(), 6);
+        assert!(
+            placed
+                .iter()
+                .all(|n| ["n3", "n4", "n5", "n6", "n7", "n8"].contains(n)),
+            "{placed:?}"
+        );
+        let busy = ["n1", "n2", "n3", "n4", "n13", "n14", "n15", "n16"];
+        let placed = block_place(&free_except(&busy), 6, &blocks, &[]).unwrap();
+        let latest = placed.iter().map(|(_, start)| *start).max();
+        assert_eq!(latest, Some(60), "waits instead of b1+b2");
+        let first_half = ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"];
+        let names = sorted(placed);
+        let in_first: Vec<bool> = names.iter().map(|n| first_half.contains(n)).collect();
+        assert!(
+            in_first.iter().all(|&x| x) || in_first.iter().all(|&x| !x),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn block_job_beyond_the_largest_level_uses_the_whole_topology() {
+        let blocks = four_blocks("4,8");
+        let busy = ["n1", "n2", "n3", "n4", "n5"];
+        let placed = sorted(block_place(&free_except(&busy), 10, &blocks, &[]).unwrap());
+        assert_eq!(placed.len(), 10);
+        assert!(placed.iter().all(|n| !n.starts_with('u')), "{placed:?}");
+    }
+
+    fn base_blocks_of(placed: &[(&'static str, i64)]) -> BTreeSet<usize> {
+        placed
+            .iter()
+            .map(|(name, _)| (name[1..].parse::<usize>().expect("node number") - 1) / 4)
+            .collect()
+    }
+
+    #[test]
+    fn block_job_spans_at_most_its_size_over_the_smaller_block_size() {
+        // Sizes skip a doubling, as Slurm's 30,120: 8 nodes use the 16-node
+        // level but at most ceil(8 / 4) = 2 of its base blocks.
+        let blocks = four_blocks("4,16");
+        let busy = ["n1", "n2", "n5", "n6", "n9", "n10", "n13", "n14"];
+        let placed = block_place(&free_except(&busy), 8, &blocks, &[]).unwrap();
+        let latest = placed.iter().map(|(_, start)| *start).max();
+        assert_eq!(
+            latest,
+            Some(60),
+            "waits rather than spreading over 4 blocks"
+        );
+        assert_eq!(base_blocks_of(&placed).len(), 2, "{placed:?}");
+    }
+
+    #[test]
+    fn required_nodes_beyond_the_smaller_block_limit_never_fit() {
+        let blocks = four_blocks("4,16");
+        assert_eq!(
+            block_place(&free_except(&[]), 8, &blocks, &["n1", "n5", "n9"]),
+            Err(TopologyUnplaced)
+        );
+    }
+
+    #[test]
+    fn a_job_past_the_only_block_size_spans_few_racks() {
+        // 8 racks of 18 with 5 free in each: a 36-node job waits for 2 racks
+        // instead of starting across all 8, as in Slurm.
+        let names: Vec<String> = (0..8)
+            .flat_map(|r| (1..=18).map(move |n| format!("r{r}n{n}")))
+            .collect();
+        let conf: String = (0..8)
+            .map(|r| format!("BlockName=b{r} Nodes=r{r}n[1-18]\n"))
+            .chain(std::iter::once("BlockSizes=18\n".to_string()))
+            .collect();
+        let file = spur_core::topology::TopologyFile::parse_conf(&conf).expect("valid blocks");
+        let Some(Topology::Block(blocks)) = file.topologies.into_iter().next().map(|t| t.topology)
+        else {
+            panic!("expected blocks");
+        };
+        let candidates: Vec<(&str, DateTime<Utc>)> = names
+            .iter()
+            .map(|name| {
+                let n: usize = name.split('n').nth(1).unwrap().parse().unwrap();
+                (name.as_str(), at(if n <= 5 { 0 } else { 60 }))
+            })
+            .collect();
+        fn name_of<'n>(name: &&'n str) -> &'n str {
+            name
+        }
+        let placed = place_in_blocks(candidates, 36, &blocks, |_| false, name_of).unwrap();
+        assert_eq!(placed.iter().map(|(_, start)| *start).max(), Some(at(60)));
+        let racks: BTreeSet<&str> = placed.iter().map(|(name, _)| &name[..2]).collect();
+        assert_eq!(racks.len(), 2, "{racks:?}");
+    }
+
+    #[test]
+    fn block_levels_stop_at_the_first_that_holds_every_block() {
+        // As in Slurm, levels beyond the one holding all four blocks are dropped.
+        let blocks = four_blocks("4,8,16,32,64");
+        assert_eq!(blocks.level_units(), [1, 2, 4]);
+        let placed = sorted(block_place(&free_except(&[]), 12, &blocks, &[]).unwrap());
+        let used: BTreeSet<&str> = placed
+            .iter()
+            .map(|n| &blocks.tree.node_switch[*n][..])
+            .collect();
+        assert_eq!(used.len(), 3, "whole base blocks: {placed:?}");
+        let whole = sorted(block_place(&free_except(&[]), 16, &blocks, &[]).unwrap());
+        assert_eq!(whole.len(), 16);
+    }
+
+    #[test]
+    fn block_placement_ignores_nodes_outside_every_block() {
+        let blocks = four_blocks("4");
+        let only_outside = [("u1", 0), ("u2", 0)];
+        assert_eq!(
+            block_place(&only_outside, 1, &blocks, &[]),
+            Err(TopologyUnplaced)
+        );
+        assert_eq!(
+            block_place(&free_except(&[]), 1, &blocks, &["u1"]),
+            Err(TopologyUnplaced)
+        );
+    }
+
+    #[test]
+    fn block_placement_keeps_required_nodes_in_one_block() {
+        let blocks = four_blocks("4,8");
+        let placed = block_place(&free_except(&[]), 6, &blocks, &["n10"]).unwrap();
+        assert_eq!(placed[0].0, "n10");
+        assert!(sorted(placed)
+            .iter()
+            .all(|n| ["n9", "n10", "n11", "n12", "n13", "n14", "n15", "n16"].contains(n)));
+        assert_eq!(
+            block_place(&free_except(&[]), 4, &blocks, &["n1", "n9"]),
+            Err(TopologyUnplaced)
+        );
     }
 
     #[test]

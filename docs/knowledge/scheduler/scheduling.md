@@ -80,13 +80,16 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   because a stale follower holds replicated names without the file. Since a topology from the file
   is enforced for every job, that refusal applies to every job in the partition.
 - `ClusterState::topology_shape` is the one place that decides how a partition's topology shapes a
-  job: `Enforced` (multi-node job, enforced tree, not exempted by `TopologyParam=TopoOptional`),
-  `Hint` (multi-node job asking for `--topology`), or `Unshaped`. `plan_placement`,
+  job: `EnforcedBlocks` (enforced block topology, any node count, `TopoOptional` ignored),
+  `Enforced` (multi-node job, enforced tree, not exempted by `TopologyParam=TopoOptional`),
+  `Hint` (multi-node job asking for `--topology`), or `Unshaped`. Only trees exempt single-node
+  jobs. `plan_placement`,
   `placement_topologies` (immediate-trial cost) and `topology_splits_partitions` (per-partition
   plans) all read it; a rule added to only one of them makes placement disagree with its cost or
   its partition split. Trial cost per candidate node is depth² plus the job's node count for a hint,
   times the most switches above any leaf for an enforced tree, plus (switches above + 1) · log n
-  for a job with a switch count; unshaped jobs pay nothing. These bounds assume an immediate trial
+  for a job with a switch count; enforced blocks pay 2 · log n + 3 per node plus
+  blocks · (needed + 1) + blocks² once; unshaped jobs pay nothing. These bounds assume an immediate trial
   sees one start time (it keeps only nodes free now); trials over future starts must revisit them.
 - An enforced tree routes multi-node placement through `topology::place_in_tree`: one switch, the
   earliest start, then the lowest level, then the fewest candidates free by that start. Membership
@@ -94,6 +97,21 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   its children; `Switch::parent` keeps only the first, for distances. Leaves without a common parent
   are never combined, and a job no switch can hold reports `TopologyUnavailable` (`Resources` plus a
   description). Immediate placement shares `plan_placement`, so trials obey it.
+- An enforced block topology shapes a job only when some node it could ever use is in a block
+  (`ClusterState::could_use_a_block`, inside `topology_shape`; ignores node state, time and
+  packing hints so placement, trial cost and the per-partition split agree). Such a job,
+  single-node included, is placed through `topology::place_in_blocks`; others fall through to the
+  normal shapes, as Slurm skips its block algorithm when no candidate is in a block. An additive
+  `--nodelist` naming a non-block node reports `OutsideBlocks`. `ClusterState::nodes_outside_blocks`
+  feeds the once-per-node warning in `PassView::read`. The placer uses the smallest `block_sizes` level that holds the job (aligned
+  runs of base blocks in file order; none big enough means the whole topology), earliest start,
+  then fewest available nodes, with at most `BlockLevels::max_lower` (job size over the next
+  smaller level's size, rounded up) of the smaller blocks, required ones counted first.
+  `place_in_blocks` bisects the distinct starts (`BlockSearch::group_at`), which is sound only
+  while fit stays monotone in time; keep any new block rule monotone or go back to a scan. Nodes outside every base block are never used. `TopoOptional` does
+  not apply to blocks, as in Slurm, whose block plugin ignores it. Placement levels and the
+  `AggregatedBlock=` records of `scontrol show topology` both come from
+  `BlockTopology::level_units` (`aggregated_blocks` builds the records); change them together.
 - `--switches` (`JobSpec::switches`) caps the leaves until `switch_deadline`, the wait's end
   counted from `Job::switch_wait_since`. The wait is resolved against `max_switch_wait_secs` at
   submit, because the scheduler has no config. A switch request also opts a job into the tree under

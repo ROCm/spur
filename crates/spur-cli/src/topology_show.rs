@@ -127,8 +127,13 @@ pub fn render(
                     .collect();
                 matches(&b.name, &have)
             }) {
+                let kind = if block.aggregated {
+                    "AggregatedBlock"
+                } else {
+                    "BlockName"
+                };
                 out.push_str(&format!(
-                    "BlockName={} BlockIndex={} Nodes={} BlockSize={}\n",
+                    "{kind}={} BlockIndex={} Nodes={} BlockSize={}\n",
                     block.name, block.index, block.nodes, block.size
                 ));
             }
@@ -228,12 +233,29 @@ mod tests {
                 TopologyInfo {
                     name: "rack".into(),
                     kind: "block".into(),
-                    blocks: vec![TopologyBlockInfo {
-                        name: "b1".into(),
-                        index: 0,
-                        nodes: "tux[0-3]".into(),
-                        size: 4,
-                    }],
+                    blocks: vec![
+                        TopologyBlockInfo {
+                            name: "b0".into(),
+                            index: 0,
+                            nodes: "tux[0-1]".into(),
+                            size: 2,
+                            aggregated: false,
+                        },
+                        TopologyBlockInfo {
+                            name: "b1".into(),
+                            index: 1,
+                            nodes: "tux[2-3]".into(),
+                            size: 2,
+                            aggregated: false,
+                        },
+                        TopologyBlockInfo {
+                            name: "b[0-1]".into(),
+                            index: 2,
+                            nodes: "tux[0-3]".into(),
+                            size: 4,
+                            aggregated: true,
+                        },
+                    ],
                     ..Default::default()
                 },
                 TopologyInfo {
@@ -266,7 +288,14 @@ mod tests {
         let (out, _) = render(&response(), &query(&["rack"])).unwrap();
         assert_eq!(
             out,
-            "BlockName=b1 BlockIndex=0 Nodes=tux[0-3] BlockSize=4\n"
+            "BlockName=b0 BlockIndex=0 Nodes=tux[0-1] BlockSize=2\n\
+             BlockName=b1 BlockIndex=1 Nodes=tux[2-3] BlockSize=2\n\
+             AggregatedBlock=b[0-1] BlockIndex=2 Nodes=tux[0-3] BlockSize=4\n"
+        );
+        let (out, _) = render(&response(), &query(&["rack", "node=tux[1-2]"])).unwrap();
+        assert_eq!(
+            out,
+            "AggregatedBlock=b[0-1] BlockIndex=2 Nodes=tux[0-3] BlockSize=4\n"
         );
     }
 

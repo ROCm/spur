@@ -7022,9 +7022,20 @@ fn topologies_to_proto(
                                 index: index as u32,
                                 nodes: spur_core::hostlist::compress(&sw.nodes),
                                 size: size as u32,
+                                aggregated: false,
                             })
                         })
                         .collect();
+                    info.blocks
+                        .extend(block.aggregated_blocks().into_iter().map(|record| {
+                            TopologyBlockInfo {
+                                name: spur_core::hostlist::compress(&record.blocks),
+                                index: record.index as u32,
+                                nodes: spur_core::hostlist::compress(&record.nodes),
+                                size: record.size as u32,
+                                aggregated: true,
+                            }
+                        }));
                 }
                 Topology::Flat => info.kind = "flat".into(),
             }
@@ -21147,7 +21158,18 @@ mod tests {
             .iter()
             .map(|b| (b.name.as_str(), b.index, b.nodes.as_str(), b.size))
             .collect();
-        assert_eq!(blocks, [("b1", 0, "n[2-3]", 2), ("b0", 1, "n[0-1]", 2)]);
+        assert_eq!(
+            blocks,
+            [
+                ("b1", 0, "n[2-3]", 2),
+                ("b0", 1, "n[0-1]", 2),
+                ("b[0-1]", 2, "n[0-3]", 4)
+            ]
+        );
+        assert_eq!(
+            rack.blocks.iter().map(|b| b.aggregated).collect::<Vec<_>>(),
+            [false, false, true]
+        );
         assert_eq!(wire.topologies[2].kind, "flat");
     }
 

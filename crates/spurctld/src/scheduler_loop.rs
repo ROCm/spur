@@ -999,14 +999,15 @@ impl PassView {
         let reservations = cluster.get_reservations();
         let handoffs = cluster.preemption_handoffs(in_quota, &nodes, &reservations);
         let view = cluster.fabric_view(Utc::now());
+        let registered = cluster.get_nodes();
         let topologies = config
             .topology
             .as_ref()
-            .map(|config| config.build_set(&cluster.get_nodes(), &view))
+            .map(|config| config.build_set(&registered, &view))
             .unwrap_or_default();
         let partitions = cluster.get_partitions();
         cluster.warn_unknown_partition_topologies(&config, &partitions);
-        Self {
+        let view = Self {
             nodes,
             partitions,
             reservations,
@@ -1016,7 +1017,12 @@ impl PassView {
             fabric: spur_sched::traits::FabricSchedulingContext { view },
             topologies,
             script_placement_default: config.controller.script_placement,
-        }
+        };
+        cluster.warn_nodes_outside_blocks(&ClusterState {
+            nodes: &registered,
+            ..view.state()
+        });
+        view
     }
 
     pub(crate) fn state(&self) -> ClusterState<'_> {
@@ -1106,7 +1112,14 @@ pub(crate) fn report_unscheduled(
     cluster.annotate_partition_cap_pending(&unplaced, scheduler.partition_cap_blocks());
     cluster.annotate_fabric_pending(&scheduler.fabric_unavailable_jobs());
     cluster.annotate_topology_unknown_pending(&scheduler.topology_unknown_jobs());
-    cluster.annotate_topology_pending(&scheduler.topology_unavailable_jobs());
+    cluster.annotate_topology_pending(
+        &scheduler.topology_unavailable_jobs(),
+        crate::cluster::TOPOLOGY_UNAVAILABLE_DESC,
+    );
+    cluster.annotate_topology_pending(
+        &scheduler.outside_blocks_jobs(),
+        crate::cluster::OUTSIDE_BLOCKS_DESC,
+    );
     cluster.annotate_switches_pending(&scheduler.switches_unavailable_jobs());
 }
 

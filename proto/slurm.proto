@@ -1025,7 +1025,8 @@ message TopologyBlockInfo {
   string name = 1;
   uint32 index = 2;       // position in the topology file
   string nodes = 3;       // hostlist
-  uint32 size = 4;        // planning base block size
+  uint32 size = 4;        // node count of a full block at this level
+  bool aggregated = 5;    // a block above the base level (Slurm AggregatedBlock)
 }
 
 message TopologyInfo {

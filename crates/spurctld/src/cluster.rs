@@ -77,6 +77,11 @@ pub const LAUNCH_FAILURE_HELD_DESC: &str = "launch failed requeued held";
 pub const TOPOLOGY_UNAVAILABLE_DESC: &str =
     "Resources: no single switch or block of the partition's topology can hold the job; inspect scontrol show topology";
 
+/// Pending description for a job whose additive `--nodelist` names a node no
+/// block of the partition's enforced block topology lists.
+pub const OUTSIDE_BLOCKS_DESC: &str =
+    "Resources: a requested node is in no block of the partition's topology, so no block can hold the job; inspect scontrol show topology";
+
 /// Seconds to defer a job by after its `requeue_count`-th launch failure,
 /// doubling per attempt from the same base the preemption requeue uses.
 ///
@@ -773,6 +778,9 @@ pub struct ClusterManager {
     /// `(partition, topology)` pairs already warned about as unknown, so each
     /// is logged once until it resolves again.
     unknown_topology_warned: parking_lot::Mutex<HashSet<(String, String)>>,
+    /// Nodes already warned about as outside every block, so each is logged
+    /// once until it joins a block or leaves the partition.
+    outside_blocks_warned: parking_lot::Mutex<BTreeSet<String>>,
     reconfigure_lock: parking_lot::Mutex<()>,
     partitions: RwLock<Vec<Partition>>,
     /// Names of partitions that were runtime-deleted. Used to suppress config-file
@@ -1431,6 +1439,7 @@ impl ClusterManager {
             node_names_unsaved_warned: std::sync::atomic::AtomicBool::new(false),
             node_names_mismatch_warned: std::sync::atomic::AtomicBool::new(false),
             unknown_topology_warned: parking_lot::Mutex::new(HashSet::new()),
+            outside_blocks_warned: parking_lot::Mutex::new(BTreeSet::new()),
             reconfigure_lock: parking_lot::Mutex::new(()),
             partitions: RwLock::new(partitions),
             deleted_partition_names: RwLock::new(HashSet::new()),
@@ -1531,6 +1540,29 @@ impl ClusterManager {
             );
         }
         *warned = unknown;
+    }
+
+    /// Warn once about nodes a partition's enforced block topology lists in no
+    /// block, as Slurm does at startup. Jobs that can only use them are placed
+    /// without the blocks. Called from the leader's scheduling pass, so nodes
+    /// that register later and reloaded topologies are covered.
+    pub fn warn_nodes_outside_blocks(&self, state: &spur_sched::traits::ClusterState<'_>) {
+        let outside: BTreeSet<String> = state
+            .nodes_outside_blocks()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut warned = self.outside_blocks_warned.lock();
+        let new: Vec<String> = outside.difference(&warned).cloned().collect();
+        if !new.is_empty() {
+            warn!(
+                count = new.len(),
+                nodes = %spur_core::hostlist::compress(&new),
+                "block topology lacks access to these nodes; jobs that can only use them are \
+                 placed without the blocks"
+            );
+        }
+        *warned = outside;
     }
 
     /// Skip a node for new dispatch for the configured cooldown after it rejected a
@@ -8994,8 +9026,8 @@ impl ClusterManager {
     }
 
     /// Explain jobs no unit of their enforced topology can hold, as Slurm
-    /// reports them: `Resources`, with the topology named in the description.
-    pub fn annotate_topology_pending(&self, ids: &[JobId]) {
+    /// reports them: `Resources`, with the topology named in `desc`.
+    pub fn annotate_topology_pending(&self, ids: &[JobId], desc: &str) {
         let mut jobs = self.jobs.write();
         for id in ids {
             if let Some(job) = jobs.get_mut(id) {
@@ -9003,10 +9035,7 @@ impl ClusterManager {
                     && !job.pending_reason.is_scheduling_hold()
                     && !job.reason_explains_begin_hold(Utc::now())
                 {
-                    job.set_pending_reason_desc(
-                        PendingReason::Resources,
-                        TOPOLOGY_UNAVAILABLE_DESC,
-                    );
+                    job.set_pending_reason_desc(PendingReason::Resources, desc);
                 }
             }
         }
@@ -17730,6 +17759,64 @@ state = "UP"
             cm.get_jobs(&JobFilter::default()).len(),
             1,
             "no duplicate check while one is in flight"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_checks_run_on_nodes_outside_every_block() {
+        let dir = TempDir::new().unwrap();
+        let blocks = dir.path().join("topology.conf");
+        std::fs::write(&blocks, "BlockName=b0 Nodes=n1\n").unwrap();
+        let mut config = config_with_checks(vec![health_check("/opt/nhc.sh", 300)]);
+        config.health.max_unavailable = "100%".into();
+        config.topology = Some(spur_core::topology::TopologyConfig {
+            file: Some(blocks),
+            ..Default::default()
+        });
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+
+        cm.run_node_health_pass();
+        wait_for("both checks submitted", || {
+            cm.get_jobs(&JobFilter::default()).len() == 2
+        });
+
+        let pass = one_pass(&cm);
+        let mut started: Vec<String> = pass
+            .assignments
+            .iter()
+            .flat_map(|a| a.nodes.clone())
+            .collect();
+        started.sort();
+        assert_eq!(started, ["n1", "n2"], "n2 is in no block but still checked");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listed_node_outside_every_block_is_explained() {
+        let dir = TempDir::new().unwrap();
+        let blocks = dir.path().join("topology.conf");
+        std::fs::write(&blocks, "BlockName=b0 Nodes=n1\n").unwrap();
+        let mut config = test_config();
+        config.topology = Some(spur_core::topology::TopologyConfig {
+            file: Some(blocks),
+            ..Default::default()
+        });
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_node(&cm, "n2", 8, 16000);
+        let mut spec = basic_spec("needs-n2");
+        spec.num_nodes = 2;
+        spec.num_tasks = 2;
+        spec.nodelist = Some("n2".into());
+        let job = submit_and_wait(&cm, spec);
+
+        let mut pass = one_pass(&cm);
+        pass.after_placement(&cm).await;
+
+        assert_eq!(
+            cm.get_job(job).unwrap().pending_reason_desc.as_deref(),
+            Some(OUTSIDE_BLOCKS_DESC)
         );
     }
 

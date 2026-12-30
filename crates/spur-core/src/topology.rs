@@ -10,8 +10,8 @@ use crate::hostlist;
 mod set;
 mod slurm_file;
 pub use set::{
-    wants_locality, BlockTopology, NamedTopology, Topology, TopologySet, TopologySetError,
-    DEFAULT_TOPOLOGY,
+    wants_locality, AggregatedBlock, BlockTopology, NamedTopology, Topology, TopologySet,
+    TopologySetError, DEFAULT_TOPOLOGY,
 };
 pub use slurm_file::{TopologyFile, TopologyFileError, MAX_TOPOLOGY_FILE_BYTES};
 

@@ -11,7 +11,9 @@ use spur_core::partition_limits::MemoryAdjustment;
 use spur_core::reservation::Reservation;
 use spur_core::resource::ResourceAllocations;
 use spur_core::script_placement::ScriptPlacement;
-use spur_core::topology::{wants_locality, NamedTopology, TopologySet, TopologyTree};
+use spur_core::topology::{
+    wants_locality, BlockTopology, NamedTopology, TopologySet, TopologyTree,
+};
 
 use crate::partition_cap::PartitionNodeUsage;
 
@@ -45,6 +47,10 @@ pub enum PartitionTopology<'a> {
 pub enum TopologyShape<'a> {
     /// Placement must stay under one switch of this tree.
     Enforced(&'a TopologyTree),
+    /// Placement must stay inside one block (or aggregated level) of these
+    /// blocks, and never uses nodes outside every block. Only a job that could
+    /// use some block node gets this shape.
+    EnforcedBlocks(&'a BlockTopology),
     /// Placement prefers nodes close together in this tree.
     Hint(&'a TopologyTree),
     /// Topology does not change where the job goes.
@@ -52,20 +58,16 @@ pub enum TopologyShape<'a> {
 }
 
 impl<'a> TopologyShape<'a> {
-    pub fn tree(self) -> Option<&'a TopologyTree> {
-        match self {
-            Self::Enforced(tree) | Self::Hint(tree) => Some(tree),
-            Self::Unshaped => None,
-        }
-    }
-
     fn same_as(self, other: Self) -> bool {
         match (self, other) {
             (Self::Enforced(a), Self::Enforced(b)) | (Self::Hint(a), Self::Hint(b)) => {
                 std::ptr::eq(a, b)
             }
+            (Self::EnforcedBlocks(a), Self::EnforcedBlocks(b)) => std::ptr::eq(a, b),
             (Self::Unshaped, Self::Unshaped) => true,
-            (Self::Enforced(_) | Self::Hint(_) | Self::Unshaped, _) => false,
+            (Self::Enforced(_) | Self::EnforcedBlocks(_) | Self::Hint(_) | Self::Unshaped, _) => {
+                false
+            }
         }
     }
 }
@@ -118,13 +120,20 @@ impl<'a> ClusterState<'a> {
 
     /// How the topology of `partition` shapes the placement of `job`, or
     /// `None` when the partition names a topology this controller has not
-    /// loaded. A single node has no locality, so only multi-node jobs are
-    /// shaped: by an enforced tree (unless `TopoOptional` exempts the job), or
-    /// by any topology's locality when the job asks for it.
+    /// loaded. An enforced block topology shapes every job that could use one
+    /// of its nodes, single-node jobs included. Otherwise a single node has no
+    /// locality, so only multi-node jobs are shaped: by an enforced tree (unless
+    /// `TopoOptional` exempts the job), or by any topology's locality when the
+    /// job asks for it.
     pub fn topology_shape(&self, job: &Job, partition: Option<&str>) -> Option<TopologyShape<'a>> {
         let PartitionTopology::Known(named) = self.topology_for(partition) else {
             return None;
         };
+        if let Some(blocks) = crate::topology::enforced_blocks(named)
+            .filter(|blocks| self.could_use_a_block(job, partition, blocks))
+        {
+            return Some(TopologyShape::EnforcedBlocks(blocks));
+        }
         if job.spec.num_nodes <= 1 {
             return Some(TopologyShape::Unshaped);
         }
@@ -140,6 +149,55 @@ impl<'a> ClusterState<'a> {
             Some(tree) if wants_locality(job.spec.topology.as_deref()) => TopologyShape::Hint(tree),
             _ => TopologyShape::Unshaped,
         })
+    }
+
+    /// Whether any node `job` could ever use in `partition` is in a block. As
+    /// in Slurm, a job with no such node is placed as if the blocks did not
+    /// exist. Node state, time and packing hints are ignored so placement,
+    /// trial cost and the per-partition split always agree.
+    fn could_use_a_block(
+        &self,
+        job: &Job,
+        partition: Option<&str>,
+        blocks: &BlockTopology,
+    ) -> bool {
+        let placement = crate::node_match::NodePlacement::new_ignoring_preferred_nodes(job);
+        let reservation = job
+            .spec
+            .reservation
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .and_then(|name| self.reservations.iter().find(|r| r.name == name));
+        let in_scope = |node: &Node| match partition {
+            Some(name) => node.partitions.iter().any(|p| p == name),
+            None => placement.in_partition(node),
+        };
+        self.nodes.iter().any(|node| {
+            blocks.holds_node(&node.name)
+                && placement.allows_name(&node.name)
+                && in_scope(node)
+                && placement.has_features(node)
+                && reservation.is_none_or(|r| r.covers_node(&node.name))
+                && !(node.is_kubernetes() && job.spec.needs_native_nodes())
+        })
+    }
+
+    /// Nodes in a partition whose enforced block topology lists them in no
+    /// block, so the blocks do not apply to jobs that can only use them.
+    pub fn nodes_outside_blocks(&self) -> Vec<&'a str> {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                node.partitions
+                    .iter()
+                    .any(|partition| match self.topology_for(Some(partition)) {
+                        PartitionTopology::Known(named) => crate::topology::enforced_blocks(named)
+                            .is_some_and(|blocks| !blocks.holds_node(&node.name)),
+                        PartitionTopology::Unknown(_) => false,
+                    })
+            })
+            .map(|node| node.name.as_str())
+            .collect()
     }
 
     /// Distinct topologies that shape placement of `job` in its candidate
@@ -458,6 +516,188 @@ mod tests {
                 Some(TopologyShape::Enforced(_))
             ));
         });
+    }
+
+    fn node_in(name: &str, partitions: &[&str]) -> Node {
+        let mut node = Node::new(name.into(), Default::default());
+        node.partitions = partitions.iter().map(|p| p.to_string()).collect();
+        node
+    }
+
+    fn partition(name: &str, topology: Option<&str>) -> Partition {
+        Partition {
+            name: name.into(),
+            topology: topology.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enforced_blocks_shape_single_node_jobs() {
+        let file = spur_core::topology::TopologyFile::parse_conf("BlockName=b0 Nodes=n[0-1]\n")
+            .expect("valid blocks");
+        let mut entries = file.topologies;
+        entries[0].cluster_default = false;
+        entries.push(spur_core::topology::NamedTopology {
+            name: "flat".into(),
+            cluster_default: true,
+            topology: Topology::Flat,
+            enforced: true,
+        });
+        let topologies = TopologySet::new(entries).expect("valid set");
+        let partitions = [
+            partition("blocks", Some(DEFAULT_TOPOLOGY)),
+            partition("cpu", None),
+        ];
+        let nodes = [node_in("n0", &["blocks"]), node_in("n2", &["cpu"])];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        let single = Job::new(1, Default::default());
+        assert!(matches!(
+            state.topology_shape(&single, Some("blocks")),
+            Some(TopologyShape::EnforcedBlocks(_))
+        ));
+        let candidates: Vec<&Partition> = partitions.iter().collect();
+        assert!(state.topology_splits_partitions(&single, &candidates));
+    }
+
+    /// `topology.conf` lists only n0 and n1, and is the default for every
+    /// partition: `gpu` is n0-n1, `cpu` is n2-n3, `all` is every node.
+    #[test]
+    fn blocks_shape_only_jobs_that_could_use_a_block() {
+        let file = spur_core::topology::TopologyFile::parse_conf("BlockName=b0 Nodes=n[0-1]\n")
+            .expect("valid blocks");
+        let topologies = TopologySet::new(file.topologies).expect("valid set");
+        let partitions = [
+            partition("gpu", None),
+            partition("cpu", None),
+            partition("all", None),
+        ];
+        let nodes = [
+            node_in("n0", &["gpu", "all"]),
+            node_in("n1", &["gpu", "all"]),
+            node_in("n2", &["cpu", "all"]),
+            node_in("n3", &["cpu", "all"]),
+        ];
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture time");
+        let reservation = |name: &str, nodes: &[&str]| Reservation {
+            name: name.into(),
+            start_time: now,
+            end_time: now + chrono::Duration::hours(1),
+            nodes: nodes.iter().map(|n| n.to_string()).collect(),
+            accounts: Vec::new(),
+            users: Vec::new(),
+            flags: Default::default(),
+            owner: String::new(),
+            partition: None,
+        };
+        let reservations = [
+            reservation("cpus", &["n2", "n3"]),
+            reservation("gpus", &["n1"]),
+        ];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &reservations,
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        let job = |partition: &str, num_nodes: u32, edit: fn(&mut spur_core::job::JobSpec)| {
+            let mut spec = spur_core::job::JobSpec {
+                partition: Some(partition.into()),
+                num_nodes,
+                ..Default::default()
+            };
+            edit(&mut spec);
+            Job::new(1, spec)
+        };
+        let blocks = |job: &Job, partition: Option<&str>| {
+            matches!(
+                state.topology_shape(job, partition),
+                Some(TopologyShape::EnforcedBlocks(_))
+            )
+        };
+        let plain: fn(&mut spur_core::job::JobSpec) = |_| {};
+
+        assert!(blocks(&job("gpu", 1, plain), Some("gpu")));
+        assert!(blocks(&job("all", 2, plain), Some("all")));
+        for num_nodes in [1, 2] {
+            let cpu = job("cpu", num_nodes, plain);
+            assert!(
+                !blocks(&cpu, Some("cpu")),
+                "{num_nodes} nodes outside every block"
+            );
+            assert!(!blocks(&cpu, None), "scoped by the job's own partitions");
+        }
+        let pinned = job("all", 1, |spec| spec.nodelist = Some("n2".into()));
+        assert!(
+            !blocks(&pinned, Some("all")),
+            "a health check pinned outside the blocks"
+        );
+        let reserved = job("all", 1, |spec| spec.reservation = Some("cpus".into()));
+        assert!(!blocks(&reserved, Some("all")));
+        let reserved = job("all", 1, |spec| spec.reservation = Some("gpus".into()));
+        assert!(blocks(&reserved, Some("all")));
+        let excluded = job("all", 1, |spec| spec.exclude = Some("n[0-1]".into()));
+        assert!(!blocks(&excluded, Some("all")));
+        let additive = job("all", 2, |spec| spec.nodelist = Some("n2".into()));
+        assert!(
+            blocks(&additive, Some("all")),
+            "other block nodes are still candidates"
+        );
+
+        let both = job("gpu,cpu", 1, plain);
+        let candidates: Vec<&Partition> = partitions[..2].iter().collect();
+        assert!(state.topology_splits_partitions(&both, &candidates));
+        assert_eq!(state.placement_topologies(&both).len(), 1);
+    }
+
+    #[test]
+    fn nodes_outside_blocks_are_those_a_block_partition_cannot_use() {
+        let file = spur_core::topology::TopologyFile::parse_conf("BlockName=b0 Nodes=n[0-1]\n")
+            .expect("valid blocks");
+        let mut entries = file.topologies;
+        entries.push(spur_core::topology::NamedTopology {
+            name: "flat".into(),
+            cluster_default: false,
+            topology: Topology::Flat,
+            enforced: true,
+        });
+        let topologies = TopologySet::new(entries).expect("valid set");
+        let partitions = [partition("all", None), partition("opted-out", Some("flat"))];
+        let nodes = [
+            node_in("n0", &["all"]),
+            node_in("n2", &["all"]),
+            node_in("n3", &["opted-out"]),
+        ];
+        let usage = PartitionNodeUsage::new();
+        let state = ClusterState {
+            nodes: &nodes,
+            partitions: &partitions,
+            reservations: &[],
+            topologies: &topologies,
+            fabric: None,
+            busy_until: &HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            partition_node_usage: &usage,
+            script_placement_default: ScriptPlacement::default(),
+        };
+        assert_eq!(state.nodes_outside_blocks(), ["n2"]);
     }
 
     #[test]
