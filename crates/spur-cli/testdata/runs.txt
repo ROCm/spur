@@ -1,0 +1,65 @@
+sbatch --wait --wrap=true | a job that completes
+    exit 0
+sbatch --wait --wrap=true | a job that fails with 5
+    exit 5
+sbatch --wait --wrap=true | a job that fails without a status
+    exit 1
+sbatch --wait --wrap=true | a cancelled job
+    exit 1
+sbatch --wait --wrap=true | a job out of memory
+    exit 1
+sbatch --wait --wrap=true | a job that is requeued
+    exit 0
+sbatch --wait --wrap=true | a controller that goes away for a moment
+    sbatch: warning: mock get_job failure
+    exit 0
+sbatch --wait --wrap=true | a job the controller no longer knows
+    sbatch: error: mock get_job failure
+    exit 1
+salloc | a shell that exits with 3
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: job 42 pending (Priority)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 3
+salloc | a job that is cancelled while it waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: job 42 ended before allocation was granted
+    exit 1
+salloc | a controller that goes away while the job waits
+    salloc: Pending job allocation 42...
+    salloc: warning: mock get_job failure
+    salloc: warning: mock get_job failure
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+srun hostname | a command that succeeds
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+srun hostname | a command that exits with 7
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: job 42 failed with exit code 7
+    > CompleteJob exit_code=7 user=alice
+    exit 7
+srun hostname | a job that is cancelled while it waits
+    srun: Pending job allocation 42...
+    Error: job 42 reached terminal state before allocation was ready
+    exit 1
+srun hostname | a controller that goes away while the job waits
+    srun: Pending job allocation 42...
+    Error: failed to get job status
+    exit 1
+SPUR_JOB_ID=42 srun hostname | a step that succeeds
+    exit 0
+SPUR_JOB_ID=42 srun hostname | a step that exits with 7
+    srun: job 42 failed with exit code 7
+    exit 7

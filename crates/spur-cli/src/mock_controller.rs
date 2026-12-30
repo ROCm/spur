@@ -35,8 +35,8 @@ pub(crate) struct StepCapture {
     get_job_calls: Arc<AtomicU32>,
     /// When set, `get_job` returns `JobInfo { user: ... }` or the configured error.
     get_job_response: Arc<Mutex<Option<Result<String, tonic::Code>>>>,
-    /// Sequence of `JobInfo` for successive `get_job` calls; last entry repeats.
-    get_job_sequence: Arc<Mutex<Vec<proto::JobInfo>>>,
+    /// Answers to successive `get_job` calls; the last one repeats.
+    get_job_script: Arc<Mutex<Vec<Result<proto::JobInfo, tonic::Code>>>>,
     /// Number of `CreateJobStep` calls the mock received.
     create_step_calls: Arc<AtomicU32>,
     /// Capabilities the mock's `Ping` answers with; empty by default (an
@@ -77,7 +77,7 @@ pub(crate) struct StepCapture {
     submitted_specs: Arc<Mutex<Vec<proto::JobSpec>>>,
     /// When set, `ping` fails with this code instead of answering capabilities.
     ping_error: Arc<Mutex<Option<tonic::Code>>>,
-    cancel_job_calls: Arc<AtomicU32>,
+    cancel_job_requests: Arc<Mutex<Vec<proto::CancelJobRequest>>>,
     /// `(job_id, cluster_name)` of every `ClusterStatus` the mock received.
     cluster_status_requests: Arc<Mutex<Vec<(u32, String)>>>,
     /// `k8s_only` of every `GetJobs` the mock received.
@@ -362,7 +362,11 @@ impl StepCapture {
     }
 
     pub(crate) fn set_get_job_sequence(&self, seq: Vec<proto::JobInfo>) {
-        *self.get_job_sequence.lock().unwrap() = seq;
+        self.set_get_job_script(seq.into_iter().map(Ok).collect());
+    }
+
+    pub(crate) fn set_get_job_script(&self, script: Vec<Result<proto::JobInfo, tonic::Code>>) {
+        *self.get_job_script.lock().unwrap() = script;
     }
 
     pub(crate) fn cluster_status_requests(&self) -> Vec<(u32, String)> {
@@ -378,7 +382,12 @@ impl StepCapture {
     }
 
     pub(crate) fn cancel_job_calls(&self) -> u32 {
-        self.cancel_job_calls.load(Ordering::SeqCst)
+        self.cancel_job_requests().len() as u32
+    }
+
+    /// Every `CancelJob` the mock received, in call order.
+    pub(crate) fn cancel_job_requests(&self) -> Vec<proto::CancelJobRequest> {
+        self.cancel_job_requests.lock().unwrap().clone()
     }
 
     /// Every `CompleteJob` the mock received, in call order.
@@ -556,10 +565,12 @@ mock_controller_impl! {
             let call_idx = self.capture.get_job_calls.fetch_add(1, Ordering::SeqCst) as usize;
 
             {
-                let seq = self.capture.get_job_sequence.lock().unwrap();
-                if !seq.is_empty() {
-                    let idx = call_idx.min(seq.len() - 1);
-                    return Ok(tonic::Response::new(seq[idx].clone()));
+                let script = self.capture.get_job_script.lock().unwrap();
+                if let Some(answer) = script.get(call_idx).or(script.last()) {
+                    return match answer {
+                        Ok(job) => Ok(tonic::Response::new(job.clone())),
+                        Err(code) => Err(tonic::Status::new(*code, "mock get_job failure")),
+                    };
                 }
             }
 
@@ -589,9 +600,9 @@ mock_controller_impl! {
 
         async fn cancel_job(
             &self,
-            _request: tonic::Request<proto::CancelJobRequest>,
+            request: tonic::Request<proto::CancelJobRequest>,
         ) -> Result<tonic::Response<()>, tonic::Status> {
-            self.capture.cancel_job_calls.fetch_add(1, Ordering::SeqCst);
+            self.capture.cancel_job_requests.lock().unwrap().push(request.into_inner());
             Ok(tonic::Response::new(()))
         }
 

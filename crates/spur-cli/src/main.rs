@@ -32,6 +32,8 @@ mod nodelist;
 mod opt_source;
 mod privilege;
 mod reason;
+#[cfg(test)]
+mod run_inventory;
 mod sacct;
 mod sacctmgr;
 mod salloc;

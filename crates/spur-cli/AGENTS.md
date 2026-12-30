@@ -29,6 +29,9 @@ Kind-dependent decisions follow the launch-kind rule in
   the failing test prints; a new option also needs a command line in `spec_inventory.rs`, and
   its variables a value in `sample` there. Those command lines also check `merge_directives`,
   which lists sbatch's options by hand.
+- `testdata/runs.txt` pins how whole runs of sbatch --wait, salloc and srun wait and end: what
+  they print, what they ask of the controller, and their exit status (`run_inventory.rs`).
+  Each is a process of its own, since these commands end in `process::exit`.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `ResourceOpts::settle_conflicts` applies Slurm's option-source rule
