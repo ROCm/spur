@@ -89,6 +89,8 @@ pub(crate) struct StepCapture {
     /// `(job_id, exit_code, user)` for every `CompleteJob` the mock received.
     complete_job_calls: Arc<Mutex<Vec<(u32, i32, String)>>>,
     complete_job_error: Arc<Mutex<Option<tonic::Code>>>,
+    /// Whether the next request to end a job is refused, for its connection.
+    end_job_refused: Arc<AtomicBool>,
     /// `node_addr` handed back from `CreateJobStep`, so a test can point an
     /// interactive step at a mock agent instead of an empty address.
     create_step_node_addr: Arc<Mutex<String>>,
@@ -401,6 +403,19 @@ impl StepCapture {
         self.complete_job_calls.lock().unwrap().clone()
     }
 
+    /// Refuse the next `cancel_job` or `complete_job`, as a restarted controller does over a
+    /// connection from before.
+    pub(crate) fn refuse_next_end_of_job(&self) {
+        self.end_job_refused.store(true, Ordering::SeqCst);
+    }
+
+    fn connection_for_end_of_job(&self) -> Result<(), tonic::Status> {
+        match self.end_job_refused.swap(false, Ordering::SeqCst) {
+            true => Err(tonic::Status::unauthenticated("stale credential")),
+            false => Ok(()),
+        }
+    }
+
     /// Make `complete_job` fail, so a test can drive the cancel-on-failure fallback.
     pub(crate) fn set_complete_job_error(&self, code: tonic::Code) {
         *self.complete_job_error.lock().unwrap() = Some(code);
@@ -611,6 +626,7 @@ mock_controller_impl! {
             &self,
             request: tonic::Request<proto::CancelJobRequest>,
         ) -> Result<tonic::Response<()>, tonic::Status> {
+            self.capture.connection_for_end_of_job()?;
             self.capture.cancel_job_requests.lock().unwrap().push(request.into_inner());
             Ok(tonic::Response::new(()))
         }
@@ -619,6 +635,7 @@ mock_controller_impl! {
             &self,
             request: tonic::Request<proto::CompleteJobRequest>,
         ) -> Result<tonic::Response<()>, tonic::Status> {
+            self.capture.connection_for_end_of_job()?;
             let request = request.into_inner();
             self.capture.complete_job_calls.lock().unwrap().push((
                 request.job_id,

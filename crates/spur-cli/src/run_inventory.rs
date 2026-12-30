@@ -35,6 +35,8 @@ struct Run {
     inner: i32,
     /// The job never has room for the step.
     busy: bool,
+    /// The controller restarts before the job ends.
+    restarts: bool,
     interrupt: Option<Interrupt>,
 }
 
@@ -73,6 +75,7 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
         history: history.into(),
         inner: 0,
         busy: false,
+        restarts: false,
         interrupt: None,
     }
 }
@@ -84,6 +87,11 @@ impl Run {
 
     fn busy(self) -> Self {
         Self { busy: true, ..self }
+    }
+
+    fn restarts(self) -> Self {
+        let restarts = true;
+        Self { restarts, ..self }
     }
 
     fn env(self, env: &'static [(&'static str, &'static str)]) -> Self {
@@ -152,6 +160,12 @@ fn runs() -> Vec<Run> {
         run(SALLOC, "a shell that exits with 3", reasons()).inner(3),
         run(
             SALLOC,
+            "a controller that restarts while the shell runs",
+            [running()],
+        )
+        .restarts(),
+        run(
+            SALLOC,
             "a job that waits for its nodes",
             [dispatched(), dispatched(), running()],
         ),
@@ -179,6 +193,12 @@ fn runs() -> Vec<Run> {
         run(SALLOC, "a job the controller does not know", unknown()),
         run(SRUN, "a command that succeeds", reasons()),
         run(SRUN, "a command that exits with 7", [running()]).inner(7),
+        run(
+            SRUN,
+            "a controller that restarts while the command runs",
+            [running()],
+        )
+        .restarts(),
         run(SRUN, "a job that is requeued before it starts", requeued()),
         run(SRUN, "a job that is cancelled while it waits", cancelled()),
         run(
@@ -265,6 +285,9 @@ async fn transcript(run: Run) -> String {
         exit_code: run.inner,
         ..Default::default()
     });
+    if run.restarts {
+        capture.refuse_next_end_of_job();
+    }
     if run.busy {
         // More often than any run asks.
         (0..100).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));

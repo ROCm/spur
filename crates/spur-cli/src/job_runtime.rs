@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
-use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobState};
+use spur_proto::proto::{CancelJobRequest, CompleteJobRequest, GetJobRequest, JobInfo, JobState};
 use tonic::{Code, Status};
 
 use crate::job_opts::StartLimit;
@@ -241,6 +241,37 @@ impl<'a> Watch<'a> {
 /// stranded: a job without its client ends at the latest with InactiveLimit or its time limit.
 const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Ends the job with the exit status of what its client ran in it. If the controller refuses that,
+/// cancels it, so that it does not keep its nodes.
+pub(crate) async fn complete(
+    client: &mut Controller,
+    controllers: &str,
+    job_id: u32,
+    owner: &str,
+    exit_code: i32,
+    tool: &str,
+) {
+    let request = |mut client: Controller| {
+        let user = owner.to_owned();
+        async move {
+            let request = CompleteJobRequest {
+                job_id,
+                exit_code,
+                user,
+            };
+            client.complete_job(request).await
+        }
+    };
+    let complete = ask(client, controllers, request);
+    let failure = match tokio::time::timeout(GIVE_UP_TIMEOUT, complete).await {
+        Ok(Ok(_)) => return,
+        Ok(Err(status)) => status.message().to_owned(),
+        Err(_) => "timed out".to_owned(),
+    };
+    eprintln!("{tool}: warning: could not complete job {job_id}, cancelling it: {failure}");
+    cancel(client, controllers, job_id, owner, tool).await;
+}
+
 /// Cancels the job, or says that it could not.
 pub(crate) async fn cancel(
     client: &mut Controller,
@@ -449,6 +480,22 @@ mod tests {
                 user,
             };
             assert_eq!(capture.cancel_job_requests(), [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_cannot_be_completed_is_cancelled() {
+        for refusal in [None, Some(Code::FailedPrecondition)] {
+            let (addr, capture) = mock_controller::spawn().await;
+            if let Some(code) = refusal {
+                capture.set_complete_job_error(code);
+            }
+            let mut client = mock_controller::client(addr).await;
+            complete(&mut client, &addr.to_string(), 3, "alice", 137, "srun").await;
+            let completions = capture.complete_job_calls();
+            assert_eq!(completions[0], (3, 137, "alice".to_owned()));
+            let cancels = capture.cancel_job_requests().len();
+            assert_eq!(cancels, refusal.is_some() as usize);
         }
     }
 

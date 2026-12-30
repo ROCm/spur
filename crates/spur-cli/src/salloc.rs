@@ -15,7 +15,7 @@ use clap::Parser;
 use spur_core::job_request::Work;
 use spur_core::spur_env::SpurEnv;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
-use spur_proto::proto::{CancelJobRequest, JobInfo, JobSpec, SubmitJobRequest};
+use spur_proto::proto::{JobInfo, JobSpec, SubmitJobRequest};
 use std::io::IsTerminal;
 
 /// Allocate resources for an interactive job.
@@ -170,15 +170,8 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
 
     drop(_keepalive);
 
-    // Shell exited — cancel allocation
     eprintln!("salloc: Relinquishing job allocation {}", job_id);
-    let _ = client
-        .cancel_job(CancelJobRequest {
-            job_id,
-            signal: 0,
-            user: owner,
-        })
-        .await;
+    job_runtime::cancel(&mut client, &controller, job_id, &owner, "salloc").await;
 
     std::process::exit(exit_code);
 }

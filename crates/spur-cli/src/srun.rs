@@ -9,7 +9,7 @@ use crate::job_opts::{
     license_gres, AllocWaitOpts, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
     CPU_CONFLICT, MEM_CONFLICT,
 };
-use crate::job_runtime::{self, Ended};
+use crate::job_runtime::{self, Controller, Ended};
 use crate::opt_source::{self, surviving, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
@@ -19,9 +19,9 @@ use spur_core::device::DeviceClass;
 use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, HOLD_SCRIPT};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
-    CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
-    CreateJobStepRequest, GetJobRequest, GetNodeRequest, JobSpec, JobState, RunStepRequest,
-    StepGres, StepResources, StreamJobOutputChunk, StreamJobOutputRequest, SubmitJobRequest,
+    CompleteJobStepRequest, ContainerSpec, CreateJobStepRequest, GetJobRequest, GetNodeRequest,
+    JobSpec, JobState, RunStepRequest, StepGres, StepResources, StreamJobOutputChunk,
+    StreamJobOutputRequest, SubmitJobRequest,
 };
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -1121,61 +1121,24 @@ async fn run_step_with_retry(
     }))
 }
 
-/// Bounds the client's terminal RPCs so a stuck controller cannot hang the
-/// user's shell. Giving up does not strand the allocation: the controller
-/// finishes a standalone PTY job when its shell exits, and InactiveLimit reaps
-/// any other allocation once its client has gone (unless a site sets it to 0).
+/// Bounds closing a step that srun gives up, so a stuck controller cannot hang the user's shell.
+/// The step ends with its job at the latest.
 const TERMINAL_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn release_srun_allocation(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    user: &str,
-    exit_code: i32,
-) {
-    let complete = client.complete_job(CompleteJobRequest {
-        job_id,
-        exit_code,
-        user: user.to_string(),
-    });
-    let complete_err = match tokio::time::timeout(TERMINAL_RPC_TIMEOUT, complete).await {
-        Ok(Ok(_)) => return,
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "timed out".to_string(),
-    };
-    eprintln!("srun: warning: failed to release allocation for job {job_id}: {complete_err}");
-    let cancel = client.cancel_job(CancelJobRequest {
-        job_id,
-        signal: 2,
-        user: user.to_string(),
-    });
-    match tokio::time::timeout(TERMINAL_RPC_TIMEOUT, cancel).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(ce)) => eprintln!(
-            "srun: warning: failed to cancel job {job_id} after CompleteJob failure: {ce}"
-        ),
-        Err(_) => eprintln!("srun: warning: timed out cancelling job {job_id}"),
-    }
-}
-
-/// Job-level counterpart to `run_interactive_pty`'s step completion: `Ok`
-/// releases via `CompleteJob` like a non-pty step; `Err` still cancels.
+/// Ends the job of a standalone `srun --pty`. A session that brought no exit status says nothing
+/// about how its work went, so its job counts as cancelled.
 async fn conclude_pty_session(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
+    client: &mut Controller,
+    controllers: &str,
     job_id: u32,
     owner: &str,
     result: &Result<i32>,
 ) {
     match result {
-        Ok(exit_code) => release_srun_allocation(client, job_id, owner, *exit_code).await,
-        Err(_) => {
-            let cancel = client.cancel_job(CancelJobRequest {
-                job_id,
-                signal: 0,
-                user: owner.to_string(),
-            });
-            let _ = tokio::time::timeout(TERMINAL_RPC_TIMEOUT, cancel).await;
+        Ok(code) => {
+            job_runtime::complete(client, controllers, job_id, owner, *code, "srun").await;
         }
+        Err(_) => job_runtime::cancel(client, controllers, job_id, owner, "srun").await,
     }
 }
 
@@ -1293,7 +1256,7 @@ async fn run_standalone_srun(
             PtySession::JobShell,
         )
         .await;
-        conclude_pty_session(&mut client, job_id, &owner, &result).await;
+        conclude_pty_session(&mut client, &args.controller, job_id, &owner, &result).await;
         // SrunProlog already ran for this invocation; pair it.
         run_srun_epilog(hooks, work_dir).await;
         std::process::exit(result?);
@@ -1324,7 +1287,8 @@ async fn run_standalone_srun(
             Ok(result) => result.exit_code,
             Err(_) => 1,
         };
-        release_srun_allocation(&mut client, job_id, &owner, exit_code).await;
+        let controllers = &args.controller;
+        job_runtime::complete(&mut client, controllers, job_id, &owner, exit_code, "srun").await;
         let ended = Ended::exited(dispatch_result?.exit_code);
         finish(&format!("job {job_id}"), ended, hooks, work_dir).await;
     }
@@ -4300,89 +4264,17 @@ mod tests {
         }
     }
 
-    /// Job-level counterpart to `run_interactive_pty`'s step completion — the
-    /// standalone `--pty` path has nothing else to release the job's allocation.
     #[tokio::test]
-    async fn conclude_pty_session_completes_the_job_on_a_clean_exit() {
-        let (addr, capture) = crate::mock_controller::spawn().await;
-        let mut client = crate::mock_controller::client(addr).await;
-
-        conclude_pty_session(&mut client, 55, "alice", &Ok(0)).await;
-
-        assert_eq!(
-            capture.complete_job_calls(),
-            vec![(55, 0, "alice".to_string())],
-            "a session that reported a real exit code must release through CompleteJob"
-        );
-        assert_eq!(
-            capture.cancel_job_calls(),
-            0,
-            "a clean exit must not also be recorded as a cancellation"
-        );
-    }
-
-    /// A nonzero exit is still a real answer from the remote session, not
-    /// evidence the job should read as cancelled.
-    #[tokio::test]
-    async fn conclude_pty_session_completes_the_job_with_a_nonzero_exit_code() {
-        let (addr, capture) = crate::mock_controller::spawn().await;
-        let mut client = crate::mock_controller::client(addr).await;
-
-        conclude_pty_session(&mut client, 55, "alice", &Ok(137)).await;
-
-        assert_eq!(
-            capture.complete_job_calls(),
-            vec![(55, 137, "alice".to_string())],
-            "the remote's own reported exit code must be forwarded verbatim"
-        );
-        assert_eq!(capture.cancel_job_calls(), 0);
-    }
-
-    /// Only a session that never got to report an outcome leaves the job
-    /// genuinely unaccounted for.
-    #[tokio::test]
-    async fn conclude_pty_session_cancels_only_when_no_exit_code_ever_came_back() {
-        let (addr, capture) = crate::mock_controller::spawn().await;
-        let mut client = crate::mock_controller::client(addr).await;
-
-        conclude_pty_session(
-            &mut client,
-            55,
-            "alice",
-            &Err(anyhow::anyhow!(
-                "InteractiveSession RPC failed: transport error"
-            )),
-        )
-        .await;
-
-        assert_eq!(
-            capture.cancel_job_calls(),
-            1,
-            "with no real outcome ever reported, cancelling is the only safe option"
-        );
-        assert!(capture.complete_job_calls().is_empty());
-    }
-
-    /// `release_srun_allocation`'s own fallback still applies when reached
-    /// through the pty path: a rejected `CompleteJob` still cancels the job.
-    #[tokio::test]
-    async fn conclude_pty_session_falls_back_to_cancel_when_complete_job_is_rejected() {
-        let (addr, capture) = crate::mock_controller::spawn().await;
-        capture.set_complete_job_error(tonic::Code::FailedPrecondition);
-        let mut client = crate::mock_controller::client(addr).await;
-
-        conclude_pty_session(&mut client, 55, "alice", &Ok(0)).await;
-
-        assert_eq!(
-            capture.complete_job_calls().len(),
-            1,
-            "the real exit code must still be offered to CompleteJob first"
-        );
-        assert_eq!(
-            capture.cancel_job_calls(),
-            1,
-            "a rejected CompleteJob must still fall back to cancelling the job"
-        );
+    async fn only_a_session_without_an_exit_status_cancels_its_job() {
+        for (code, cancels) in [(Some(0), 0), (Some(137), 0), (None, 1)] {
+            let (addr, capture) = crate::mock_controller::spawn().await;
+            let mut client = crate::mock_controller::client(addr).await;
+            let result = code.context("the stream broke");
+            conclude_pty_session(&mut client, &addr.to_string(), 55, "alice", &result).await;
+            let completed = code.map(|code| (55, code, "alice".to_owned()));
+            assert_eq!(capture.complete_job_calls(), Vec::from_iter(completed));
+            assert_eq!(capture.cancel_job_calls(), cancels);
+        }
     }
 
     /// The step's supervisor outlives an agent restart, so a stream dropped

@@ -29,6 +29,13 @@ salloc | a shell that exits with 3
     salloc: Relinquishing job allocation 42
     > CancelJob signal=0 user=alice
     exit 3
+salloc | a controller that restarts while the shell runs
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
 salloc | a job that waits for its nodes
     salloc: Pending job allocation 42...
     salloc: Nodes n[1-2] are ready for job 42
@@ -88,6 +95,11 @@ srun hostname | a command that exits with 7
     srun: job 42 failed with exit code 7
     > CompleteJob exit_code=7 user=alice
     exit 7
+srun hostname | a controller that restarts while the command runs
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
 srun hostname | a job that is requeued before it starts
     srun: Pending job allocation 42...
     srun: job 42 pending (Resources)
