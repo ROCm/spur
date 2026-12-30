@@ -4,10 +4,11 @@
 use crate::clap_exit::usage_error;
 use crate::export_env::without_credentials;
 use crate::input_env::{self, SALLOC};
-use crate::interrupt::{CancelsJob, Signals};
+use crate::interrupt::{eprintln, CancelsJob, OpenStep, Signals};
 use crate::job_opts::{AllocWaitOpts, JobOpts, PlacementOpts, ResourceOpts};
 use crate::job_runtime;
 use crate::opt_source::{self, Source, Sources};
+use crate::srun::{PtySession, PtyStep};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::error::ErrorKind;
@@ -109,7 +110,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let submission = client.submit_job(SubmitJobRequest {
         spec: Some(job_spec),
     });
-    let response = signals.or_exit(submission).await;
+    let response = signals.answer_to(submission).await;
     let response = response.context("job submission failed")?;
 
     let response = response.into_inner();
@@ -165,7 +166,11 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let exit_code = if interactive_step {
         run_shell_on_node(&mut client, job_id, &owner, &shell).await
     } else {
-        run_local_shell(&shell, allocation_shell_env(job_id, &job_info)).await?
+        let shell = run_local_shell(&shell, allocation_shell_env(job_id, &job_info)).await;
+        shell.unwrap_or_else(|error| {
+            eprintln!("salloc: error: {error:#}");
+            1
+        })
     };
 
     drop(_keepalive);
@@ -198,18 +203,16 @@ async fn run_shell_on_node(
     owner: &str,
     shell: &str,
 ) -> i32 {
-    let session = crate::srun::run_interactive_pty(
-        client,
-        job_id,
-        vec![shell.to_string()],
-        String::new(),
-        owner,
-        None,
+    let step = PtyStep {
+        command: vec![shell.to_string()],
+        node: String::new(),
+        container: None,
         // salloc submitted its environment with the job, whose session has it.
-        Default::default(),
-        crate::srun::PtySession::Extra,
-    )
-    .await;
+        env: Default::default(),
+        session: PtySession::Extra,
+    };
+    let open = OpenStep::default();
+    let session = crate::srun::run_interactive_pty(client, job_id, owner, step, &open).await;
     match session {
         Ok(exit_code) => exit_code,
         Err(e) => {

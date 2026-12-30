@@ -74,7 +74,7 @@ pub(crate) struct StepCapture {
     /// client-side refusal never reached the controller.
     submit_job_calls: Arc<AtomicU32>,
     /// Whether `SubmitJob` never gets an answer.
-    submit_job_hangs: Arc<AtomicBool>,
+    submit_job_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     /// The `JobSpec` of every `SubmitJob` the mock received.
     submitted_specs: Arc<Mutex<Vec<proto::JobSpec>>>,
     /// When set, `ping` fails with this code instead of answering capabilities.
@@ -89,8 +89,8 @@ pub(crate) struct StepCapture {
     /// `(job_id, exit_code, user)` for every `CompleteJob` the mock received.
     complete_job_calls: Arc<Mutex<Vec<(u32, i32, String)>>>,
     complete_job_error: Arc<Mutex<Option<tonic::Code>>>,
-    /// Whether the next request to end a job is refused, for its connection.
-    end_job_refused: Arc<AtomicBool>,
+    /// How many more requests to end a job are refused, for their connection.
+    end_job_refusals: Arc<AtomicU32>,
     /// `node_addr` handed back from `CreateJobStep`, so a test can point an
     /// interactive step at a mock agent instead of an empty address.
     create_step_node_addr: Arc<Mutex<String>>,
@@ -356,8 +356,10 @@ impl StepCapture {
         self.submit_job_calls.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn hang_submit_job(&self) {
-        self.submit_job_hangs.store(true, Ordering::SeqCst);
+    pub(crate) fn hang_submit_job(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.submit_job_gate.lock().unwrap() = Some(gate.clone());
+        gate
     }
 
     pub(crate) fn submitted_specs(&self) -> Vec<proto::JobSpec> {
@@ -403,17 +405,26 @@ impl StepCapture {
         self.complete_job_calls.lock().unwrap().clone()
     }
 
-    /// Refuse the next `cancel_job` or `complete_job`, as a restarted controller does over a
-    /// connection from before.
-    pub(crate) fn refuse_next_end_of_job(&self) {
-        self.end_job_refused.store(true, Ordering::SeqCst);
+    /// Refuse the next `count` requests to cancel or complete a job, as during a restart.
+    pub(crate) fn refuse_next_ends_of_job(&self, count: u32) {
+        self.end_job_refusals.store(count, Ordering::SeqCst);
     }
 
     fn connection_for_end_of_job(&self) -> Result<(), tonic::Status> {
-        match self.end_job_refused.swap(false, Ordering::SeqCst) {
-            true => Err(tonic::Status::unauthenticated("stale credential")),
-            false => Ok(()),
+        let one_less = |left: u32| left.checked_sub(1);
+        let order = Ordering::SeqCst;
+        match self.end_job_refusals.fetch_update(order, order, one_less) {
+            Ok(_) => Err(tonic::Status::unauthenticated("stale credential")),
+            Err(_) => Ok(()),
         }
+    }
+
+    /// Whether the last scripted answer of `get_job` is a job that has ended.
+    fn job_has_ended(&self) -> bool {
+        let script = self.get_job_script.lock().unwrap();
+        let last = script.last().and_then(|answer| answer.as_ref().ok());
+        let state = last.and_then(|job| proto::JobState::try_from(job.state).ok());
+        state.is_some_and(|state| spur_core::job::JobState::from_proto(state).is_terminal())
     }
 
     /// Make `complete_job` fail, so a test can drive the cancel-on-failure fallback.
@@ -610,8 +621,9 @@ mock_controller_impl! {
             request: tonic::Request<proto::SubmitJobRequest>,
         ) -> Result<tonic::Response<proto::SubmitJobResponse>, tonic::Status> {
             self.capture.submit_job_calls.fetch_add(1, Ordering::SeqCst);
-            if self.capture.submit_job_hangs.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
+            let gate = self.capture.submit_job_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
             }
             if let Some(spec) = request.into_inner().spec {
                 self.capture.submitted_specs.lock().unwrap().push(spec);
@@ -628,6 +640,9 @@ mock_controller_impl! {
         ) -> Result<tonic::Response<()>, tonic::Status> {
             self.capture.connection_for_end_of_job()?;
             self.capture.cancel_job_requests.lock().unwrap().push(request.into_inner());
+            if self.capture.job_has_ended() {
+                return Err(tonic::Status::failed_precondition("the job has already ended"));
+            }
             Ok(tonic::Response::new(()))
         }
 
@@ -899,13 +914,15 @@ pub(crate) fn lazy_client(
     ))
 }
 
-/// Reserve a localhost port and release it, so connecting to it is refused
-/// immediately instead of hanging until the connect timeout.
+/// A localhost port that refuses connections at once. It stays bound, without listening, or the
+/// server of another test could get it.
 pub(crate) async fn unreachable_addr() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    listener.local_addr().expect("local addr")
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    socket.bind(any_port).expect("bind ephemeral port");
+    let addr = socket.local_addr().expect("local addr");
+    std::mem::forget(socket);
+    addr
 }
 
 #[cfg(test)]

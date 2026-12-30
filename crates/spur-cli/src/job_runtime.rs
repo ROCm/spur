@@ -9,17 +9,21 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
-use spur_proto::proto::{CancelJobRequest, CompleteJobRequest, GetJobRequest, JobInfo, JobState};
+use spur_proto::proto::{
+    CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, GetJobRequest, JobInfo, JobState,
+};
 use tonic::{Code, Status};
 
+use crate::interrupt::eprintln;
 use crate::job_opts::StartLimit;
 
 pub(crate) type Controller = SlurmControllerClient<spur_client::auth::AuthChannel>;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Bounds one request, so that a controller which hangs does not stop a wait.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds one request, so that a controller which hangs does not stop a wait, or keep another one
+/// from being asked within [`GIVE_UP_TIMEOUT`].
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 // Real sockets defeat `start_paused`, so the tests poll faster instead.
 #[cfg(test)]
@@ -156,12 +160,15 @@ struct Watch<'a> {
 
 impl<'a> Watch<'a> {
     fn new(client: &'a mut Controller, controllers: &'a str, job_id: u32, tool: &'a str) -> Self {
+        let mut ticks = tokio::time::interval(poll_interval());
+        // Or the looks that a slow answer held up would follow it at once, and see the same twice.
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             client,
             controllers,
             job_id,
             tool,
-            ticks: tokio::time::interval(poll_interval()),
+            ticks,
             bad_news: false,
             said_lost: false,
             said_unknown_state: false,
@@ -237,9 +244,9 @@ impl<'a> Watch<'a> {
     }
 }
 
-/// Bounds giving a job up, so that a stuck controller does not keep the user's shell. Nothing is
-/// stranded: a job without its client ends at the latest with InactiveLimit or its time limit.
-const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds giving a job or a step up, so that a stuck controller does not keep the user's shell.
+/// Nothing is stranded: a job without its client ends with InactiveLimit or its time limit.
+pub(crate) const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ends the job with the exit status of what its client ran in it. If the controller refuses that,
 /// cancels it, so that it does not keep its nodes.
@@ -262,14 +269,11 @@ pub(crate) async fn complete(
             client.complete_job(request).await
         }
     };
-    let complete = ask(client, controllers, request);
-    let failure = match tokio::time::timeout(GIVE_UP_TIMEOUT, complete).await {
-        Ok(Ok(_)) => return,
-        Ok(Err(status)) => status.message().to_owned(),
-        Err(_) => "timed out".to_owned(),
-    };
-    eprintln!("{tool}: warning: could not complete job {job_id}, cancelling it: {failure}");
-    cancel(client, controllers, job_id, owner, tool).await;
+    if let Err(status) = insist(client, controllers, request).await {
+        let failure = status.message();
+        eprintln!("{tool}: warning: could not complete job {job_id}, cancelling it: {failure}");
+        cancel(client, controllers, job_id, owner, tool).await;
+    }
 }
 
 /// Cancels the job, or says that it could not.
@@ -280,51 +284,96 @@ pub(crate) async fn cancel(
     submit_user: &str,
     tool: &str,
 ) {
-    let cancel = async {
-        let user = owner(client, controllers, job_id, submit_user).await;
-        // Signal 0 is "cancel"; any other is one to send to the job.
-        let request = |mut client: Controller| {
-            let (signal, user) = (0, user.clone());
-            async move {
-                let request = CancelJobRequest {
-                    job_id,
-                    signal,
-                    user,
-                };
-                client.cancel_job(request).await
-            }
-        };
-        ask(client, controllers, request).await
+    let request = |mut client: Controller| {
+        let submit_user = submit_user.to_owned();
+        async move {
+            // The controller can have the owner under another name than the one that submitted the
+            // job, for example that of a JWT.
+            let job = client.get_job(GetJobRequest { job_id }).await;
+            let owner = job.map(|job| job.into_inner().user).unwrap_or_default();
+            let request = CancelJobRequest {
+                job_id,
+                // Any other signal is one to send to the job.
+                signal: 0,
+                user: Some(owner).filter(|o| !o.is_empty()).unwrap_or(submit_user),
+            };
+            client.cancel_job(request).await
+        }
     };
-    let failure = match tokio::time::timeout(GIVE_UP_TIMEOUT, cancel).await {
-        Ok(Ok(_)) => return,
-        Ok(Err(status)) => status.message().to_owned(),
-        Err(_) => "timed out".to_owned(),
-    };
-    eprintln!("{tool}: warning: could not cancel job {job_id}: {failure}");
+    let cancelled = insist(client, controllers, request).await;
+    warn_unless_over(tool, format_args!("job {job_id}"), cancelled);
 }
 
-/// Whom the controller has as the job's owner. That can be another name than the one it was
-/// submitted with, for example that of a JWT.
-async fn owner(
+/// Closes a step that its client gives up, which also stops it on its nodes.
+pub(crate) async fn give_up_step(
     client: &mut Controller,
     controllers: &str,
     job_id: u32,
-    submit_user: &str,
-) -> String {
-    let look =
-        |mut client: Controller| async move { client.get_job(GetJobRequest { job_id }).await };
-    match ask(client, controllers, look).await {
-        Ok(job) if !job.get_ref().user.is_empty() => job.into_inner().user,
-        _ => submit_user.to_owned(),
+    step_id: u32,
+    user: &str,
+) {
+    let request = |mut client: Controller| {
+        let user = user.to_owned();
+        async move {
+            let request = CompleteJobStepRequest {
+                job_id,
+                step_id,
+                exit_code: 0,
+                user,
+                uid: nix::unistd::geteuid().as_raw(),
+                cancelled: true,
+            };
+            client.complete_job_step(request).await
+        }
+    };
+    let closed = insist(client, controllers, request).await;
+    warn_unless_over("srun", format_args!("step {job_id}.{step_id}"), closed);
+}
+
+/// That something has ended already is no failure to end it.
+fn warn_unless_over<T>(tool: &str, what: fmt::Arguments<'_>, ended: Result<T, Status>) {
+    let Err(status) = ended else {
+        return;
+    };
+    if !matches!(status.code(), Code::NotFound | Code::FailedPrecondition) {
+        let failure = status.message();
+        eprintln!("{tool}: warning: could not cancel {what}: {failure}");
     }
 }
 
-/// Makes a request of the controller. If that fails, makes it of each configured controller over a
-/// new connection, and stays with the first that answers.
-///
-/// A client that waits for hours needs this: a restarted controller refuses the credentials of an
-/// old connection, and a follower that lost the leader still accepts a new one.
+/// [`ask`]s until a controller answers, but no longer than [`GIVE_UP_TIMEOUT`]. A new leader may not
+/// know the job yet, so that has to show twice, as in [`Watch::next`].
+async fn insist<T, F>(
+    client: &mut Controller,
+    controllers: &str,
+    request: impl Fn(Controller) -> F,
+) -> Result<T, Status>
+where
+    F: Future<Output = Result<T, Status>>,
+{
+    let mut failure = Status::deadline_exceeded("timed out");
+    let asking = async {
+        loop {
+            let status = match ask(client, controllers, &request).await {
+                Ok(answer) => return Ok(answer),
+                Err(status) => status,
+            };
+            let known_before = failure.code() != Code::NotFound;
+            let first_unknown = status.code() == Code::NotFound && known_before;
+            if is_final(&status) && !first_unknown {
+                return Err(status);
+            }
+            failure = status;
+            tokio::time::sleep(poll_interval()).await;
+        }
+    };
+    let answer = tokio::time::timeout(GIVE_UP_TIMEOUT, asking).await;
+    answer.unwrap_or(Err(failure))
+}
+
+/// Makes a request of the controller. If that fails, asks each configured one over a new connection,
+/// and stays with the first that answers. A restarted controller refuses the credentials of an old
+/// connection, and a follower that lost the leader still accepts a new one.
 pub(crate) async fn ask<T, F>(
     client: &mut Controller,
     controllers: &str,
@@ -364,13 +413,14 @@ where
     Err(failure)
 }
 
-/// Whether the status is an answer rather than a failure to get one.
+/// Whether the status is an answer rather than a failure to get one. `Unauthenticated` is not: the
+/// service that mints our credentials may be restarting.
 fn is_final(status: &Status) -> bool {
     matches!(
         status.code(),
         Code::NotFound
             | Code::PermissionDenied
-            | Code::Unauthenticated
+            | Code::FailedPrecondition
             | Code::InvalidArgument
             | Code::Unimplemented
     )

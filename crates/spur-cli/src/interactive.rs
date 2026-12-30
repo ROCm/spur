@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::env_defaults::env_first;
+use crate::interrupt::eprintln;
 use crate::job_runtime::{self, Controller};
 use anyhow::{Context, Result};
 use spur_proto::proto::slurm_agent_client::SlurmAgentClient;

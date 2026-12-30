@@ -4,7 +4,7 @@
 use crate::clap_exit::usage_error;
 use crate::env_defaults::{apply_flag, apply_parsed_opt, apply_str, env_flag};
 use crate::input_env::{self, SBATCH};
-use crate::interrupt::{CancelsJob, Signals};
+use crate::interrupt::{eprintln, CancelsJob, Signals};
 use crate::job_opts::{
     license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
 };

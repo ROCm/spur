@@ -4,12 +4,12 @@
 use crate::env_defaults::{apply_flag, apply_str};
 use crate::image::resolve_srun_image;
 use crate::input_env::{self, SRUN};
-use crate::interrupt::{self, CancelsJob, Signals};
+use crate::interrupt::{eprintln, or_give_up_step, CancelsJob, OpenStep, Signals};
 use crate::job_opts::{
     license_gres, AllocWaitOpts, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
     CPU_CONFLICT, MEM_CONFLICT,
 };
-use crate::job_runtime::{self, Controller, Ended};
+use crate::job_runtime::{self, give_up_step, Controller, Ended};
 use crate::opt_source::{self, surviving, Source, Sources};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
@@ -26,7 +26,6 @@ use spur_proto::proto::{
 };
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const CONSTRAINT_HELP: &str = "Required node features and GPU predicates: \
     gpu.<field><op><value>, same(gpu.<field>). GPU predicates apply to new allocations only; \
@@ -183,9 +182,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     // not take over srun's environment. With --external-launcher, PRRTE's plm:slurm places its
     // daemons across the allocation, as a step that honors -N/--ntasks/--ntasks-per-node.
     if let Some(job_id) = args.jobid.filter(|_| !args.external_launcher) {
+        refuse_typed_jobid_attach(&args, &sources)?;
         // Only the hooks need the directory, and they do without.
         let work_dir = work_dir.unwrap_or_default();
-        return attach(&args, &sources, job_id, &hooks, &work_dir).await;
+        run_srun_prolog(&hooks, job_id, &work_dir).await?;
+        let node = first_node(args.placement.nodelist.as_deref().unwrap_or_default());
+        return run_session(&args, &sources, job_id, node, &hooks, &work_dir).await;
     }
 
     if args.mpi.as_deref() == Some("list") {
@@ -222,59 +224,70 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     .await
 }
 
-/// The variables that `--export` lets into a session with a terminal.
-fn session_env(args: &SrunArgs) -> HashMap<String, String> {
-    let source = crate::export_env::submission_env("srun");
-    crate::export_env::resolve_export_env(&args.process.export, source)
+async fn look_up_job(client: &mut Controller, controllers: &str, job_id: u32) -> Result<JobInfo> {
+    let look =
+        |mut client: Controller| async move { client.get_job(GetJobRequest { job_id }).await };
+    let job = job_runtime::ask(client, controllers, look).await;
+    let job = job.map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    Ok(job.into_inner())
 }
 
-/// `srun --jobid`: runs the command in a job that is already running, in a terminal of its own.
-async fn attach(
+/// The variables that `--export` lets into a session, and always the type of its terminal: the agent
+/// takes an empty environment for that of an older client.
+fn session_env(args: &SrunArgs, source: HashMap<String, String>) -> HashMap<String, String> {
+    let terminal = source.get("TERM").map_or("xterm-256color", String::as_str);
+    let terminal = terminal.to_owned();
+    let mut env = crate::export_env::resolve_export_env(&args.process.export, source);
+    env.entry("TERM".into()).or_insert(terminal);
+    env
+}
+
+/// Runs the command in a job that goes on without it, in a terminal of its own, and ends srun.
+async fn run_session(
     args: &SrunArgs,
     sources: &Sources,
     job_id: u32,
+    node: String,
     hooks: &HooksConfig,
     work_dir: &str,
 ) -> Result<()> {
-    refuse_typed_jobid_attach(args, sources)?;
     let warnings = step_unsupported_warnings(args)
         .into_iter()
         .chain(pty_step_unsupported_warnings(args, sources));
     for warning in warnings {
         eprintln!("{warning}");
     }
-    let node = first_node(args.placement.nodelist.as_deref().unwrap_or_default());
+    let ended = open_session(args, job_id, node).await;
+    // Also after a failure, to pair the prolog.
+    run_srun_epilog(hooks, job_id, work_dir).await;
+    std::process::exit(ended?);
+}
+
+async fn open_session(args: &SrunArgs, job_id: u32, node: String) -> Result<i32> {
     let channel = spur_client::auth::connect(&args.controller)
         .await
-        .context("cannot connect to controller")?;
-    let mut ctrl = spur_proto::controller_client(channel);
-    let job = ctrl
-        .get_job(GetJobRequest { job_id })
-        .await
-        .context("failed to get job info")?
-        .into_inner();
+        .context("failed to connect to spurctld")?;
+    let mut client = spur_proto::controller_client(channel);
+    let job = look_up_job(&mut client, &args.controller, job_id).await;
+    let job = job.context("failed to get job info")?;
     let known_owner = (!job.user.is_empty()).then_some(job.user.as_str());
-    let user = crate::interactive::job_caller_user(&mut ctrl, job_id, known_owner).await?;
-    // The agent would not use an operator's variables, tokens among them, in another user's job.
+    let user = crate::interactive::job_caller_user(&mut client, job_id, known_owner).await?;
+    // Another user could read our variables, tokens among them, from the processes of their job.
     let env = match job.uid == nix::unistd::geteuid().as_raw() {
-        true => session_env(args),
+        true => session_env(args, crate::export_env::submission_env("srun")),
         false => HashMap::new(),
     };
-    run_srun_prolog(hooks, job_id, work_dir).await?;
-    let result = run_interactive_pty(
-        &mut ctrl,
-        job_id,
-        args.command.clone(),
+    let step = PtyStep {
+        command: args.command.clone(),
         node,
-        &user,
-        container_spec_from_srun_args(args),
+        container: container_spec_from_srun_args(args),
         env,
-        PtySession::Extra,
-    )
-    .await;
-    // Runs before `?` so a failed session still pairs the prolog.
-    run_srun_epilog(hooks, job_id, work_dir).await;
-    std::process::exit(result?);
+        session: PtySession::Extra,
+    };
+    let open = OpenStep::default();
+    let give_up = client.clone();
+    let session = run_interactive_pty(&mut client, job_id, &user, step, &open);
+    or_give_up_step(give_up, &args.controller, job_id, &user, &open, session).await
 }
 
 fn validate_step_constraints(constraint: Option<&str>, step_mode: bool) -> Result<()> {
@@ -336,6 +349,7 @@ impl ResolvedIoPaths {
     async fn named_for_job(
         &self,
         client: &mut Controller,
+        controllers: &str,
         job_id: u32,
         work_dir: &str,
     ) -> Result<Self> {
@@ -343,11 +357,11 @@ impl ResolvedIoPaths {
         if named.stdout.is_empty() && named.stderr.is_empty() {
             return Ok(named);
         }
-        let job = client.get_job(GetJobRequest { job_id }).await;
+        let job = look_up_job(client, controllers, job_id).await;
         let job = job.context("cannot look up the job to name its output files")?;
         for path in [&mut named.stdout, &mut named.stderr] {
             if !path.is_empty() {
-                *path = output_path(path, job_id, job.get_ref(), work_dir);
+                *path = output_path(path, job_id, &job, work_dir);
             }
         }
         Ok(named)
@@ -716,17 +730,10 @@ struct StepDispatchParams<'a> {
     mpi: &'a str,
     user: &'a str,
     resources: Option<StepResources>,
-    /// Step id once a busy-share refusal has happened, else `NO_WAITING_STEP`.
-    /// The controller leaves the step runnable after such a refusal, so
-    /// Ctrl-C must close it even while a retry RunStep is in flight, not just
-    /// during the backoff sleep. Step id 0 is a valid step (the controller's
-    /// first user step id), so it cannot double as the "not waiting" value.
-    waiting_step: AtomicU64,
+    /// Closed once its end is known, so that a signal can give it up until then: also while it
+    /// waits for its share, which leaves it runnable.
+    open_step: OpenStep,
 }
-
-/// Sentinel meaning "no step is waiting on a busy-share retry". Step id 0 is
-/// a real, valid step id, so it cannot be reused for this.
-const NO_WAITING_STEP: u64 = u64::MAX;
 
 /// Backoff and notices for a step whose share is busy, as Slurm's srun prints them.
 struct BusyStepWait {
@@ -843,12 +850,6 @@ fn never_launched(status: &tonic::Status) -> bool {
     )
 }
 
-/// The step id a signal handler should abandon, from `waiting_step`'s raw
-/// value, or `None` if nothing is waiting.
-fn step_to_abandon(waiting: u64) -> Option<u32> {
-    (waiting != NO_WAITING_STEP).then_some(waiting as u32)
-}
-
 /// Confirms a step's creation once it has already made the user wait, as
 /// Slurm's srun does (`src/srun/launch.c`'s `info("%ps started", ...)` in its
 /// `(i > 0) || step_queued` branch); a step that lands on the first try needs
@@ -883,25 +884,6 @@ fn busy_step_delay(wait: &mut BusyStepWait) -> std::time::Duration {
     delay
 }
 
-/// Closes a step srun gives up on before it ran. A step the controller already
-/// ended is a no-op there, so failures are not worth reporting.
-async fn abandon_step(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    step_id: u32,
-    user: &str,
-) {
-    let complete = client.complete_job_step(CompleteJobStepRequest {
-        job_id,
-        step_id,
-        exit_code: 0,
-        user: user.to_string(),
-        uid: nix::unistd::geteuid().as_raw(),
-        cancelled: true,
-    });
-    let _ = tokio::time::timeout(TERMINAL_RPC_TIMEOUT, complete).await;
-}
-
 async fn dispatch_step(
     client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
@@ -909,7 +891,10 @@ async fn dispatch_step(
 ) -> Result<StepDispatchResult> {
     let args = params.args;
     let work_dir = params.work_dir;
-    let io = params.io.named_for_job(client, job_id, work_dir).await?;
+    let io = params
+        .io
+        .named_for_job(client, &args.controller, job_id, work_dir)
+        .await?;
     let step_mpi = params.mpi;
     let limit = args.wait.start();
     let ntasks = effective_ntasks(
@@ -938,6 +923,7 @@ async fn dispatch_step(
         .context("failed to create job step")?
         .into_inner();
     let step_id = created.step_id;
+    params.open_step.set(Some(step_id));
     let execution_credential = created.execution_credential;
 
     for warning in step_unsupported_warnings(args) {
@@ -984,20 +970,16 @@ async fn dispatch_step(
     let resp = loop {
         match run_step_with_retry(client, run_step_req.clone(), &args.controller).await {
             Ok(resp) => {
-                params.waiting_step.store(NO_WAITING_STEP, Ordering::SeqCst);
+                params.open_step.set(None);
                 if let Some(notice) = step_created_notice(&wait, job_id, step_id) {
                     eprintln!("{notice}");
                 }
                 break resp;
             }
             Err(status) if is_busy_share(&status) => {
-                // Stays set through the next RunStep too: a retry launched by
-                // the controller after we gave up would otherwise complete
-                // normally and overwrite the cancel we'd skip.
-                params.waiting_step.store(step_id as u64, Ordering::SeqCst);
                 if limit.is_over() {
-                    abandon_step(client, job_id, step_id, params.user).await;
-                    params.waiting_step.store(NO_WAITING_STEP, Ordering::SeqCst);
+                    give_up_step(client, &args.controller, job_id, step_id, params.user).await;
+                    params.open_step.set(None);
                     anyhow::bail!("step {job_id}.{step_id} {limit}");
                 }
                 if let Some(line) = wait.notice(std::time::Instant::now()) {
@@ -1009,13 +991,11 @@ async fn dispatch_step(
                 // Only a never-launched refusal is safe to abandon; anything else may
                 // have left the step running, so its real outcome is kept instead.
                 if never_launched(&status) {
-                    // Keep waiting_step set until abandon_step returns, so a signal
-                    // racing this await still sees a step to abandon (not a no-op).
-                    abandon_step(client, job_id, step_id, params.user).await;
-                    params.waiting_step.store(NO_WAITING_STEP, Ordering::SeqCst);
+                    give_up_step(client, &args.controller, job_id, step_id, params.user).await;
+                    params.open_step.set(None);
                     anyhow::bail!("{}", status.message());
                 }
-                params.waiting_step.store(NO_WAITING_STEP, Ordering::SeqCst);
+                params.open_step.set(None);
                 anyhow::bail!("RunStep dispatch failed: {status}");
             }
         }
@@ -1090,6 +1070,7 @@ async fn run_step_with_retry(
     controller_addr: &str,
 ) -> Result<spur_proto::proto::RunStepResponse, tonic::Status> {
     let mut last_error = None;
+    let mut refused_before = false;
     for attempt in 0..RUN_STEP_RETRY_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(run_step_retry_backoff()).await;
@@ -1109,7 +1090,12 @@ async fn run_step_with_retry(
         }
         match client.run_step(req.clone()).await {
             Ok(response) => return Ok(response.into_inner()),
-            Err(status) if is_transient_error(&status) => {
+            // A restarted controller refuses the credentials of the old connection, but only that.
+            Err(status)
+                if is_transient_error(&status)
+                    || status.code() == tonic::Code::Unauthenticated
+                        && !std::mem::replace(&mut refused_before, true) =>
+            {
                 eprintln!(
                     "srun: lost controller connection (attempt {}/{}), reconnecting...",
                     attempt + 1,
@@ -1127,10 +1113,6 @@ async fn run_step_with_retry(
     }))
 }
 
-/// Bounds closing a step that srun gives up, so a stuck controller cannot hang the user's shell.
-/// The step ends with its job at the latest.
-const TERMINAL_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Ends the job of a standalone `srun --pty`. A session that brought no exit status says nothing
 /// about how its work went, so its job counts as cancelled.
 async fn conclude_pty_session(
@@ -1145,30 +1127,6 @@ async fn conclude_pty_session(
             job_runtime::complete(client, controllers, job_id, owner, *code, "srun").await;
         }
         Err(_) => job_runtime::cancel(client, controllers, job_id, owner, "srun").await,
-    }
-}
-
-async fn dispatch_step_cancellable(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    params: &StepDispatchParams<'_>,
-    cancel_job_on_interrupt: bool,
-) -> Result<StepDispatchResult> {
-    if cancel_job_on_interrupt {
-        return dispatch_step(client, job_id, params).await;
-    }
-    let mut abandon_client = client.clone();
-    let mut signals = Signals::all()?;
-    tokio::select! {
-        result = dispatch_step(client, job_id, params) => result,
-        signal = signals.next() => {
-            if let Some(waiting) = step_to_abandon(params.waiting_step.load(Ordering::SeqCst)) {
-                abandon_step(&mut abandon_client, job_id, waiting, params.user).await;
-            }
-            let how = if signal == 2 { "interrupted" } else { "terminated" };
-            eprintln!("\nsrun: step {how}");
-            std::process::exit(interrupt::exit_status(signal));
-        }
     }
 }
 
@@ -1203,7 +1161,7 @@ async fn run_standalone_srun(
     let submission = client.submit_job(SubmitJobRequest {
         spec: Some(job_spec),
     });
-    let submit_resp = signals.or_exit(submission).await;
+    let submit_resp = signals.answer_to(submission).await;
     let submit_resp = submit_resp.context("job submission failed")?.into_inner();
     for warning in &submit_resp.warnings {
         eprintln!("srun: warning: {warning}");
@@ -1252,30 +1210,22 @@ async fn run_standalone_srun(
 
     if args.pty {
         eprintln!("srun: opening interactive session on {}", running.nodelist);
-        let result = run_interactive_pty(
-            &mut client,
-            job_id,
-            args.command.clone(),
-            String::new(),
-            &owner,
-            container_spec_from_srun_args(args),
-            session_env(args),
-            PtySession::JobShell,
-        )
-        .await;
+        let step = PtyStep {
+            command: args.command.clone(),
+            node: String::new(),
+            container: container_spec_from_srun_args(args),
+            env: session_env(args, crate::export_env::submission_env("srun")),
+            session: PtySession::JobShell,
+        };
+        let open = OpenStep::default();
+        let result = run_interactive_pty(&mut client, job_id, &owner, step, &open).await;
         conclude_pty_session(&mut client, &args.controller, job_id, &owner, &result).await;
         // SrunProlog already ran for this invocation; pair it.
         run_srun_epilog(hooks, job_id, work_dir).await;
         std::process::exit(result?);
     }
 
-    let job = client
-        .get_job(GetJobRequest { job_id })
-        .await
-        .context("failed to get job after allocation")?
-        .into_inner();
-
-    let registered = job.srun_step_dispatch; // launch-kind-ok: how the controller dispatched it
+    let registered = running.srun_step_dispatch; // launch-kind-ok: how the controller dispatched it
     if registered {
         let step_params = StepDispatchParams {
             args,
@@ -1286,10 +1236,9 @@ async fn run_standalone_srun(
             mpi,
             user: &owner,
             resources: None,
-            waiting_step: AtomicU64::new(NO_WAITING_STEP),
+            open_step: OpenStep::default(),
         };
-        let dispatch_result =
-            dispatch_step_cancellable(&mut client, job_id, &step_params, true).await;
+        let dispatch_result = dispatch_step(&mut client, job_id, &step_params).await;
         let exit_code = match &dispatch_result {
             Ok(result) => result.exit_code,
             Err(_) => 1,
@@ -1710,21 +1659,33 @@ pub(crate) enum PtySession {
     Extra,
 }
 
-/// `env` holds the user's variables; without any, the session starts from the job's.
-#[allow(clippy::too_many_arguments)]
+/// A step with a terminal.
+pub(crate) struct PtyStep {
+    pub(crate) command: Vec<String>,
+    /// Empty for the job's first one.
+    pub(crate) node: String,
+    pub(crate) container: Option<ContainerSpec>,
+    /// The user's variables. Without any, the session starts from the job's.
+    pub(crate) env: HashMap<String, String>,
+    pub(crate) session: PtySession,
+}
+
 pub(crate) async fn run_interactive_pty(
     ctrl: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
-    command: Vec<String>,
-    node: String,
     user: &str,
-    container: Option<ContainerSpec>,
-    env: HashMap<String, String>,
-    session: PtySession,
+    step: PtyStep,
+    open: &OpenStep,
 ) -> Result<i32> {
+    let PtyStep {
+        command,
+        node,
+        container,
+        env,
+        session,
+    } = step;
     let winsize = crate::interactive::get_terminal_size();
 
-    let mut created_step: Option<u32> = None;
     let mut cached_step: Option<(u32, String, String)> = None;
     // The controller resolves the step's own container against the parent job's
     // (inheriting `salloc/sbatch --container-image`) and echoes the effective spec;
@@ -1778,7 +1739,7 @@ pub(crate) async fn run_interactive_pty(
                     }
                 };
 
-                created_step = Some(step_resp.step_id);
+                open.set(Some(step_resp.step_id));
                 effective_container = step_resp.container.clone();
                 if step_resp.node_addr.is_empty() {
                     break 'session Err(anyhow::anyhow!(
@@ -1880,9 +1841,10 @@ pub(crate) async fn run_interactive_pty(
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("interactive session failed after retries")))
     };
 
-    if let Some(step_id) = created_step {
+    if let Some(step_id) = open.get() {
         let exit_code = interactive_exit_code(&outcome);
         complete_interactive_step(ctrl, job_id, step_id, exit_code, user).await;
+        open.set(None);
     }
 
     outcome
@@ -2023,18 +1985,8 @@ async fn run_as_step(
     work_dir: &str,
     step_mpi: &str,
 ) -> Result<()> {
-    // dispatch_step warns for the buffered path; the interactive path returns
-    // before it, so warn here — and before the controller round-trip.
-    let dispatch_kind = step_dispatch_kind(args);
-    let warnings = match dispatch_kind {
-        StepDispatchKind::Buffered => Vec::new(),
-        StepDispatchKind::Interactive { .. } => step_unsupported_warnings(args)
-            .into_iter()
-            .chain(pty_step_unsupported_warnings(args, sources))
-            .collect(),
-    };
-    for warning in warnings {
-        eprintln!("{warning}");
+    if let StepDispatchKind::Interactive { node } = step_dispatch_kind(args) {
+        return run_session(args, sources, job_id, node, hooks, work_dir).await;
     }
 
     let channel = spur_client::auth::connect(&args.controller)
@@ -2044,25 +1996,6 @@ async fn run_as_step(
 
     let io = resolve_io_paths(args);
     let user = crate::interactive::job_caller_user(&mut client, job_id, None).await?;
-
-    // An interactive step drives a PTY over InteractiveSession rather than the
-    // buffered RunStep path, so it runs its own step and owns the exit code.
-    if let StepDispatchKind::Interactive { node } = dispatch_kind {
-        let result = run_interactive_pty(
-            &mut client,
-            job_id,
-            args.command.clone(),
-            node,
-            &user,
-            container_spec_from_srun_args(args),
-            session_env(args),
-            PtySession::Extra,
-        )
-        .await;
-        // Runs before `?` so a failed session still pairs the prolog.
-        run_srun_epilog(hooks, job_id, work_dir).await;
-        std::process::exit(result?);
-    }
 
     let resources = step_resources_from_cli(args, sources)?;
     if let Some(r) = &resources {
@@ -2090,12 +2023,13 @@ async fn run_as_step(
         mpi: step_mpi,
         user: &user,
         resources,
-        waiting_step: AtomicU64::new(NO_WAITING_STEP),
+        open_step: OpenStep::default(),
     };
-    let dispatch_result =
-        dispatch_step_cancellable(&mut client, job_id, &step_params, false).await?;
-
-    let StepDispatchResult { step_id, exit_code } = dispatch_result;
+    let open = &step_params.open_step;
+    let give_up = client.clone();
+    let step = dispatch_step(&mut client, job_id, &step_params);
+    let ended = or_give_up_step(give_up, &args.controller, job_id, &user, open, step).await?;
+    let StepDispatchResult { step_id, exit_code } = ended;
     let ended = Ended::exited(exit_code);
     finish(job_id, Some(step_id), ended, hooks, work_dir).await
 }
@@ -2145,16 +2079,6 @@ mod tests {
 
     /// Step id 0 is the controller's first user step id (`allocate_step_id`
     /// starts at 0), so a step 0 left waiting must still be abandoned.
-    #[test]
-    fn step_to_abandon_treats_step_zero_as_waiting() {
-        assert_eq!(step_to_abandon(0), Some(0));
-    }
-
-    #[test]
-    fn step_to_abandon_reports_none_when_nothing_is_waiting() {
-        assert_eq!(step_to_abandon(NO_WAITING_STEP), None);
-    }
-
     /// A --pty step now runs inside the requested container, so it no longer
     /// warns that container options are dropped.
     #[test]
@@ -3229,11 +3153,23 @@ mod tests {
 
     #[test]
     fn a_session_brings_what_export_selects() {
-        let env = |argv: &[&str]| session_env(&SrunArgs::try_parse_from(argv).expect("parse"));
-        let chosen = env(&["srun", "--pty", "--export=NONE,FOO=1", "bash"]);
-        assert_eq!(chosen.get("FOO").map(String::as_str), Some("1"));
-        assert!(!chosen.contains_key("PATH"));
-        assert!(env(&["srun", "--pty", "bash"]).contains_key("PATH"));
+        let shell = |vars: &[(&str, &str)]| -> HashMap<String, String> {
+            let vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            vars.collect()
+        };
+        let source = shell(&[("PATH", "/bin"), ("TERM", "vt100")]);
+        for (export, source, brings) in [
+            ("ALL", source.clone(), source.clone()),
+            ("NONE", source.clone(), shell(&[("TERM", "vt100")])),
+            ("FOO=1", source, shell(&[("FOO", "1"), ("TERM", "vt100")])),
+            // Never empty, which would ask for the job's environment.
+            ("NONE", shell(&[]), shell(&[("TERM", "xterm-256color")])),
+        ] {
+            let export = format!("--export={export}");
+            let argv = ["srun", "--pty", &export, "bash"];
+            let args = SrunArgs::try_parse_from(argv).expect("parse");
+            assert_eq!(session_env(&args, source), brings, "{export}");
+        }
     }
 
     /// Standalone srun creates the job, so --export scopes that job's environment
@@ -4132,6 +4068,31 @@ mod tests {
         }
     }
 
+    fn step_params<'a>(args: &'a SrunArgs, io: &'a ResolvedIoPaths) -> StepDispatchParams<'a> {
+        StepDispatchParams {
+            args,
+            explicit_num_nodes: None,
+            requested_nodelist: None,
+            work_dir: "/tmp",
+            io,
+            mpi: spur_core::mpi::MPI_NONE,
+            user: "tester",
+            resources: None,
+            open_step: OpenStep::default(),
+        }
+    }
+
+    async fn open_shell(client: &mut Controller, session: PtySession) -> Result<i32> {
+        let step = PtyStep {
+            command: vec!["bash".into()],
+            node: String::new(),
+            container: None,
+            env: HashMap::new(),
+            session,
+        };
+        run_interactive_pty(client, 1, "tester", step, &OpenStep::default()).await
+    }
+
     async fn dispatch_with(
         client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
         cli: &[&str],
@@ -4148,7 +4109,7 @@ mod tests {
             mpi: spur_core::mpi::MPI_NONE,
             user: "tester",
             resources: None,
-            waiting_step: AtomicU64::new(NO_WAITING_STEP),
+            open_step: OpenStep::default(),
         };
         dispatch_step(client, 1, &params).await
     }
@@ -4219,18 +4180,9 @@ mod tests {
         let (addr, capture) = crate::mock_controller::spawn().await;
         let mut client = crate::mock_controller::client(addr).await;
 
-        let err = run_interactive_pty(
-            &mut client,
-            1,
-            vec!["bash".to_string()],
-            String::new(),
-            "tester",
-            None,
-            HashMap::new(),
-            PtySession::Extra,
-        )
-        .await
-        .expect_err("mock returns no node address, so the session cannot open");
+        let err = open_shell(&mut client, PtySession::Extra)
+            .await
+            .expect_err("mock returns no node address, so the session cannot open");
 
         assert!(err.to_string().contains("node address"), "{err}");
         assert_eq!(
@@ -4250,18 +4202,9 @@ mod tests {
         capture.set_create_step_error(tonic::Code::PermissionDenied);
         let mut client = crate::mock_controller::client(addr).await;
 
-        run_interactive_pty(
-            &mut client,
-            1,
-            vec!["bash".into()],
-            String::new(),
-            "tester",
-            None,
-            HashMap::new(),
-            PtySession::Extra,
-        )
-        .await
-        .expect_err("CreateJobStep was rejected");
+        open_shell(&mut client, PtySession::Extra)
+            .await
+            .expect_err("CreateJobStep was rejected");
 
         assert!(
             capture.complete_step_calls().is_empty(),
@@ -4279,18 +4222,9 @@ mod tests {
             let (addr, capture) = crate::mock_controller::spawn().await;
             let mut client = crate::mock_controller::client(addr).await;
 
-            run_interactive_pty(
-                &mut client,
-                1,
-                vec!["bash".into()],
-                String::new(),
-                "tester",
-                None,
-                HashMap::new(),
-                session,
-            )
-            .await
-            .expect_err("mock returns no node address, so the session cannot open");
+            open_shell(&mut client, session)
+                .await
+                .expect_err("mock returns no node address, so the session cannot open");
 
             assert_eq!(capture.create_step_job_shell(), marked, "{session:?}");
         }
@@ -4324,18 +4258,9 @@ mod tests {
         ctrl_capture.set_create_step_node_addr(agent_addr.to_string());
         let mut client = crate::mock_controller::client(ctrl_addr).await;
 
-        let exit_code = run_interactive_pty(
-            &mut client,
-            1,
-            vec!["bash".into()],
-            String::new(),
-            "tester",
-            None,
-            HashMap::new(),
-            PtySession::Extra,
-        )
-        .await
-        .expect("the dropped stream must be retried, not reported as a failure");
+        let exit_code = open_shell(&mut client, PtySession::Extra)
+            .await
+            .expect("the dropped stream must be retried, not reported as a failure");
 
         assert_eq!(
             exit_code, 3,
@@ -4369,18 +4294,9 @@ mod tests {
         ctrl_capture.set_create_step_node_addr(agent_addr.to_string());
         let mut client = crate::mock_controller::client(ctrl_addr).await;
 
-        run_interactive_pty(
-            &mut client,
-            1,
-            vec!["bash".into()],
-            String::new(),
-            "tester",
-            None,
-            HashMap::new(),
-            PtySession::Extra,
-        )
-        .await
-        .expect_err("a permanently dead stream must give up, not retry forever");
+        open_shell(&mut client, PtySession::Extra)
+            .await
+            .expect_err("a permanently dead stream must give up, not retry forever");
 
         assert_eq!(
             agent_capture.session_count(),
@@ -4411,18 +4327,9 @@ mod tests {
         ctrl_capture.set_create_step_node_addr(agent_addr.to_string());
         let mut client = crate::mock_controller::client(ctrl_addr).await;
 
-        let exit_code = run_interactive_pty(
-            &mut client,
-            1,
-            vec!["bash".into()],
-            String::new(),
-            "tester",
-            None,
-            HashMap::new(),
-            PtySession::Extra,
-        )
-        .await
-        .expect("the second attempt must succeed after the first times out");
+        let exit_code = open_shell(&mut client, PtySession::Extra)
+            .await
+            .expect("the second attempt must succeed after the first times out");
         TEST_RECONNECT_SETUP_TIMEOUT.with(|cell| cell.set(None));
 
         assert_eq!(exit_code, 3, "must return the successful retry's exit code");
@@ -4449,18 +4356,9 @@ mod tests {
         ctrl_capture.set_create_step_node_addr(agent_addr.to_string());
         let mut client = crate::mock_controller::client(ctrl_addr).await;
 
-        let exit_code = run_interactive_pty(
-            &mut client,
-            1,
-            vec!["bash".into()],
-            String::new(),
-            "tester",
-            None,
-            HashMap::new(),
-            PtySession::Extra,
-        )
-        .await
-        .expect("the second attempt must succeed after the first reports already_exists");
+        let exit_code = open_shell(&mut client, PtySession::Extra)
+            .await
+            .expect("the second attempt must succeed after the first reports already_exists");
 
         assert_eq!(exit_code, 3, "must return the successful retry's exit code");
         assert_eq!(
@@ -4777,96 +4675,71 @@ mod tests {
         );
     }
 
-    /// `waiting_step` must stay set across the abandon RPC itself, not just
-    /// up to the point it is sent — otherwise a signal racing the abandon
-    /// call sees `waiting_step == 0` and skips its own abandon, since the
-    /// in-flight one was cancelled along with the dropped dispatch future.
+    /// Whatever srun is waiting for: a signal that finds no step open leaves it running.
     #[tokio::test]
     #[serial(env_injection)]
-    async fn waiting_step_stays_set_through_the_never_launched_abandon_call() {
+    async fn a_step_is_open_to_a_signal_until_its_end_is_known() {
         let _env = EnvGuard::new();
         let _delay = BusyStepDelayGuard::zero();
-        let (addr, capture) = crate::mock_controller::spawn().await;
-        capture.push_run_step_busy("Requested nodes are busy");
-        capture.push_run_step_error(tonic::Code::FailedPrecondition, "job 1 is not running");
-        let gate = capture.gate_next_complete_job_step();
-        let mut client = crate::mock_controller::client(addr).await;
-
-        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
-        resolve_srun_env(&mut sources, &mut args).expect("resolve failed");
-        let io = empty_io();
-        let params = StepDispatchParams {
-            args: &args,
-            explicit_num_nodes: sources.is_cli("nodes").then_some(args.resources.nodes),
-            requested_nodelist: args.placement.nodelist.as_deref(),
-            work_dir: "/tmp",
-            io: &io,
-            mpi: spur_core::mpi::MPI_NONE,
-            user: "tester",
-            resources: None,
-            waiting_step: AtomicU64::new(NO_WAITING_STEP),
-        };
-
-        let check_in_flight = async {
-            gate.wait_entered().await;
-            assert_ne!(
-                params.waiting_step.load(Ordering::SeqCst),
-                NO_WAITING_STEP,
-                "waiting_step must stay set while the abandon RunStep's \
-                 CompleteJobStep call is in flight"
-            );
-            gate.release();
-        };
-
-        let (result, _) = tokio::join!(dispatch_step(&mut client, 1, &params), check_in_flight);
-        result.expect_err("the second refusal must still fail");
-        assert_eq!(params.waiting_step.load(Ordering::SeqCst), NO_WAITING_STEP);
+        let mock_step = crate::mock_controller::MOCK_STEP_ID;
+        for refusals in [0, 1] {
+            let (addr, capture) = crate::mock_controller::spawn().await;
+            let mut client = crate::mock_controller::client(addr).await;
+            let (args, _) = parse_srun(&["srun", "hostname"]);
+            let io = empty_io();
+            let params = step_params(&args, &io);
+            (0..refusals).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));
+            let running = capture.gate_next_run_step();
+            let while_it_runs = async {
+                running.wait_entered().await;
+                assert_eq!(params.open_step.get(), Some(mock_step));
+                running.release();
+            };
+            let step = dispatch_step(&mut client, 1, &params);
+            let (ended, ()) = tokio::join!(step, while_it_runs);
+            ended.expect("the step ran");
+            assert_eq!(params.open_step.get(), None);
+        }
     }
 
-    /// A retry RunStep launched after a busy refusal must still find
-    /// `waiting_step` set while it is in flight, not just during the backoff
-    /// sleep before it — otherwise a Ctrl-C landing mid-RPC leaves the step
-    /// running forever instead of being closed.
+    /// While srun closes a refused step itself, a signal drops that request and has to repeat it.
     #[tokio::test]
     #[serial(env_injection)]
-    async fn waiting_step_stays_set_across_an_in_flight_retry() {
+    async fn a_refused_step_is_open_until_it_is_closed() {
         let _env = EnvGuard::new();
-        let _delay = BusyStepDelayGuard::zero();
         let (addr, capture) = crate::mock_controller::spawn().await;
-        capture.push_run_step_busy("Requested nodes are busy");
-        let gate = capture.gate_next_run_step();
+        capture.push_run_step_error(tonic::Code::FailedPrecondition, "job 1 is not running");
+        let closing = capture.gate_next_complete_job_step();
         let mut client = crate::mock_controller::client(addr).await;
-
-        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
-        resolve_srun_env(&mut sources, &mut args).expect("resolve failed");
+        let (args, _) = parse_srun(&["srun", "hostname"]);
         let io = empty_io();
-        let params = StepDispatchParams {
-            args: &args,
-            explicit_num_nodes: sources.is_cli("nodes").then_some(args.resources.nodes),
-            requested_nodelist: args.placement.nodelist.as_deref(),
-            work_dir: "/tmp",
-            io: &io,
-            mpi: spur_core::mpi::MPI_NONE,
-            user: "tester",
-            resources: None,
-            waiting_step: AtomicU64::new(NO_WAITING_STEP),
+        let params = step_params(&args, &io);
+        let while_it_closes = async {
+            closing.wait_entered().await;
+            assert!(params.open_step.get().is_some());
+            closing.release();
         };
+        let step = dispatch_step(&mut client, 1, &params);
+        let (ended, ()) = tokio::join!(step, while_it_closes);
+        ended.expect_err("the controller refused it");
+        assert_eq!(params.open_step.get(), None);
+    }
 
-        let check_in_flight = async {
-            gate.wait_entered().await;
-            assert_ne!(
-                params.waiting_step.load(Ordering::SeqCst),
-                NO_WAITING_STEP,
-                "waiting_step must stay set while the retry RunStep is in flight"
-            );
-            gate.release();
-        };
-
-        let (result, _) = tokio::join!(dispatch_step(&mut client, 1, &params), check_in_flight);
-        let result = result.expect("dispatch should succeed once the retry completes");
-
-        assert_eq!(result.exit_code, crate::mock_controller::MOCK_EXIT_CODE);
-        assert_eq!(params.waiting_step.load(Ordering::SeqCst), NO_WAITING_STEP);
+    /// As after a restart under native auth, between two tries of a step that finds no room.
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn a_step_asks_a_restarted_controller_again() {
+        let _env = EnvGuard::new();
+        let _pause = RunStepRetryDelayGuard::zero();
+        let (addr, capture) = crate::mock_controller::spawn().await;
+        std::env::set_var("SPUR_CONTROLLER_ADDR", format!("http://{addr}"));
+        let refusal = (tonic::Code::Unauthenticated, "stale credential");
+        for (refusals, runs) in [(1, true), (2, false)] {
+            (0..refusals).for_each(|_| capture.push_run_step_error(refusal.0, refusal.1));
+            let mut client = crate::mock_controller::client(addr).await;
+            let ended = dispatch_with(&mut client, &["srun", "hostname"]).await;
+            assert_eq!(ended.is_ok(), runs, "{ended:?}");
+        }
     }
 
     #[tokio::test]
@@ -5065,7 +4938,7 @@ mod tests {
             mpi: spur_core::mpi::MPI_NONE,
             user: "tester",
             resources: None,
-            waiting_step: AtomicU64::new(NO_WAITING_STEP),
+            open_step: OpenStep::default(),
         };
 
         let result = dispatch_step(&mut client, 1, &params).await.unwrap();
@@ -5115,7 +4988,7 @@ mod tests {
         let nobody_listens = "--controller=http://127.0.0.1:1";
         let argv = ["srun", nobody_listens, "--jobid=42", "hostname"].map(String::from);
         let err = main_with_args(argv.to_vec()).await.unwrap_err().to_string();
-        assert!(err.contains("cannot connect to controller"), "got: {err}");
+        assert!(err.contains("failed to connect"), "got: {err}");
     }
 
     #[tokio::test]

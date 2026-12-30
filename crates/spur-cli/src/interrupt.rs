@@ -3,18 +3,35 @@
 
 //! What a signal does to a command that has a job or a step to give up.
 
+use std::fmt;
 use std::future::{poll_fn, Future};
+use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 
 use anyhow::{Context, Result};
 use nix::libc;
+use nix::sys::signal::{SigHandler, Signal::SIGPIPE};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::task::JoinHandle;
 
 use crate::job_runtime::{self, Controller};
 
+/// For a command that has a job to give back. The standard one panics if it cannot write, as to a
+/// terminal that was closed.
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+pub(crate) use eprintln;
+
 /// The signals that end the command. None is lost from here on, whenever someone asks for it.
-pub(crate) struct Signals(Vec<(SignalKind, Signal)>);
+pub(crate) struct Signals {
+    caught: Vec<(SignalKind, Signal)>,
+    /// One that came during a submission, for whoever gives up the job.
+    early: Option<i32>,
+}
 
 impl Signals {
     /// SIGINT, SIGTERM, and SIGHUP unless the command was started with `nohup`.
@@ -31,17 +48,18 @@ impl Signals {
 
     fn catch(kinds: impl IntoIterator<Item = SignalKind>) -> Result<Self> {
         let catch = |kind| Ok((kind, signal(kind).context("cannot catch signals")?));
-        kinds
-            .into_iter()
-            .map(catch)
-            .collect::<Result<_>>()
-            .map(Self)
+        let caught = kinds.into_iter().map(catch).collect::<Result<_>>()?;
+        let early = None;
+        Ok(Self { caught, early })
     }
 
     /// The number of the next one.
     pub(crate) async fn next(&mut self) -> i32 {
+        if let Some(signal) = self.early.take() {
+            return signal;
+        }
         poll_fn(|cx| {
-            let raised = self.0.iter_mut().find_map(|(kind, signal)| {
+            let raised = self.caught.iter_mut().find_map(|(kind, signal)| {
                 let raised = signal.poll_recv(cx).is_ready();
                 raised.then(|| kind.as_raw_value())
             });
@@ -50,13 +68,25 @@ impl Signals {
         .await
     }
 
-    /// Waits for something that has to come before there is a job to give up.
-    pub(crate) async fn or_exit<T>(&mut self, pending: impl Future<Output = T>) -> T {
-        tokio::select! {
+    /// The answer to a submission, also after a signal: the controller may have the job already,
+    /// and only the answer names it. The next caller of [`Self::next`] then gets the signal.
+    pub(crate) async fn answer_to<T>(&mut self, submission: impl Future<Output = T>) -> T {
+        tokio::pin!(submission);
+        let signal = tokio::select! {
             biased;
-            done = pending => done,
-            signal = self.next() => std::process::exit(exit_status(signal)),
+            answer = &mut submission => return answer,
+            signal = self.next() => signal,
+        };
+        tokio::select! {
+            answer = tokio::time::timeout(job_runtime::GIVE_UP_TIMEOUT, submission) => {
+                if let Ok(answer) = answer {
+                    self.early = Some(signal);
+                    return answer;
+                }
+            }
+            _ = self.next() => {}
         }
+        std::process::exit(exit_status(signal))
     }
 }
 
@@ -94,11 +124,61 @@ impl CancelsJob {
     ) -> Self {
         Self(tokio::spawn(async move {
             let signal = signals.next().await;
-            // `exit` drops nothing, and a session may have the terminal in raw mode.
-            let _ = crossterm::terminal::disable_raw_mode();
-            eprintln!("\n{tool}: cancelling job {job_id}...");
-            job_runtime::cancel(&mut client, &controllers, job_id, &submit_user, tool).await;
+            announce(tool, format_args!("job {job_id}"));
+            tokio::select! {
+                () = job_runtime::cancel(&mut client, &controllers, job_id, &submit_user, tool) => {}
+                // Whoever asks twice does not wait for the controller.
+                _ = signals.next() => {}
+            }
             std::process::exit(exit_status(signal));
         }))
     }
+}
+
+/// The step that a signal has to give up, once there is one. Not every signal finds a step open.
+#[derive(Debug, Default)]
+pub(crate) struct OpenStep(Mutex<Option<u32>>);
+
+impl OpenStep {
+    pub(crate) fn set(&self, step_id: Option<u32>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = step_id;
+    }
+
+    pub(crate) fn get(&self) -> Option<u32> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Runs a step of a job that goes on without it. A signal gives up the step and ends srun.
+pub(crate) async fn or_give_up_step<T>(
+    mut client: Controller,
+    controllers: &str,
+    job_id: u32,
+    user: &str,
+    open: &OpenStep,
+    step: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut signals = Signals::all()?;
+    let signal = tokio::select! {
+        result = step => return result,
+        signal = signals.next() => signal,
+    };
+    if let Some(step_id) = open.get() {
+        announce("srun", format_args!("step {job_id}.{step_id}"));
+        tokio::select! {
+            () = job_runtime::give_up_step(&mut client, controllers, job_id, step_id, user) => {}
+            _ = signals.next() => {}
+        }
+    }
+    std::process::exit(exit_status(signal))
+}
+
+/// Says what a signal ends. The command exits after it.
+fn announce(tool: &str, what: fmt::Arguments<'_>) {
+    // The same signal may have ended the reader of our output, as in `srun ... | tee log`.
+    // SAFETY: ignoring a signal runs no code of ours.
+    let _ = unsafe { nix::sys::signal::signal(SIGPIPE, SigHandler::SigIgn) };
+    // `exit` drops nothing, and a session may have the terminal in raw mode.
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprintln!("\n{tool}: cancelling {what}...");
 }

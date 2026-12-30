@@ -82,6 +82,22 @@ salloc | a job the controller does not know
     salloc: Pending job allocation 42...
     Error: cannot follow job 42: mock get_job failure
     exit 1
+salloc | a job that ends before the shell
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    > CancelJob signal=0 user=alice
+    exit 0
+SHELL=/nonexistent salloc | a shell that cannot start
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: error: failed to spawn shell: No such file or directory (os error 2)
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 1
 srun hostname | a command that succeeds
     srun: Pending job allocation 42...
     srun: job 42 pending (Resources)
@@ -201,7 +217,21 @@ sbatch --wait --wrap=true | SIGINT while it waits
 sbatch --wait --wrap=true | SIGTERM while it waits
     killed by signal 15
 salloc | SIGTERM while it submits the job
+    salloc: Pending job allocation 42...
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
     exit 143
+srun hostname | SIGINT while it submits the job
+    srun: Pending job allocation 42...
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+srun hostname | SIGHUP while the job waits, unheard
+    > CancelJob signal=0 user=alice
+    exit 129
+salloc | SIGHUP while the shell runs, unheard
+    > CancelJob signal=0 user=alice
+    exit 129
 salloc | SIGINT while the job waits
     salloc: Pending job allocation 42...
     salloc: job 42 pending (Resources)
@@ -266,5 +296,16 @@ nohup srun hostname | SIGHUP while the job waits
     > CompleteJob exit_code=0 user=alice
     exit 0
 SPUR_JOB_ID=42 srun hostname | SIGTERM while a step runs
-    srun: step terminated
+    srun: cancelling step 42.4242...
+    > CompleteJobStep step=4242 cancelled
+    exit 143
+SPUR_JOB_ID=42 srun --pty bash | SIGHUP while a step runs
+    srun: cancelling step 42.4242...
+    > InteractiveSession in the user's environment
+    > CompleteJobStep step=4242 cancelled
+    exit 129
+srun --jobid=42 --overlap bash | SIGTERM while the command runs
+    srun: cancelling step 42.4242...
+    > InteractiveSession in the user's environment
+    > CompleteJobStep step=4242 cancelled
     exit 143

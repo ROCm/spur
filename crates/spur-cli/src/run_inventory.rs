@@ -10,12 +10,13 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::time::Duration;
 
+use nix::sys::signal::SigHandler;
 use nix::sys::signal::Signal::{self, SIGHUP, SIGINT, SIGTERM};
 use nix::unistd::Pid;
 use spur_proto::proto::{JobInfo, JobState, RunStepResponse};
 use tonic::Code;
 
-use crate::mock_agent::{self, ScriptedSession};
+use crate::mock_agent::{self, ScriptedSession, StreamCapture};
 use crate::mock_controller::{self, StepCapture};
 use crate::snapshot;
 
@@ -39,6 +40,8 @@ struct Run {
     restarts: bool,
     /// srun has a prolog and an epilog.
     hooks: bool,
+    /// Nobody reads what it says once the signal comes, as when its terminal is gone.
+    unheard: bool,
     interrupt: Option<Interrupt>,
 }
 
@@ -69,6 +72,7 @@ const SALLOC_NOW: &[&str] = &["salloc", "--immediate"];
 const SRUN_NOW: &[&str] = &["srun", "--immediate", "hostname"];
 const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
 const IN_A_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "42")];
+const NO_SHELL: &[(&str, &str)] = &[("SHELL", "/nonexistent")];
 const IN_ANOTHER_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "7")];
 const IN_A_JOB_FOR_SLURM: &[(&str, &str)] = &[("SLURM_JOB_ID", "42")];
 
@@ -82,6 +86,7 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
         busy: false,
         restarts: false,
         hooks: false,
+        unheard: false,
         interrupt: None,
     }
 }
@@ -98,6 +103,11 @@ impl Run {
     fn restarts(self) -> Self {
         let restarts = true;
         Self { restarts, ..self }
+    }
+
+    fn unheard(self) -> Self {
+        let unheard = true;
+        Self { unheard, ..self }
     }
 
     fn hooks(self) -> Self {
@@ -145,7 +155,20 @@ fn runs() -> Vec<Run> {
     ];
     // A look that fails asks again over a new connection, so it takes two answers.
     let refused = || Err(Code::Unauthenticated);
-    let restart = || [queued(), lost(), lost(), refused(), running()];
+    let restart = || {
+        let refused = [refused(), refused(), refused(), refused()];
+        let [first, second, third, fourth] = refused;
+        [
+            queued(),
+            lost(),
+            lost(),
+            first,
+            second,
+            third,
+            fourth,
+            running(),
+        ]
+    };
     let failover = [queued(), lost(), Err(Code::NotFound), running()];
     let reasons = || [queued(), queued(), waiting("Priority"), running()];
     let cancelled = || [queued(), ended(JobCancelled)];
@@ -211,6 +234,12 @@ fn runs() -> Vec<Run> {
             restart(),
         ),
         run(SALLOC, "a job the controller does not know", unknown()),
+        run(
+            SALLOC,
+            "a job that ends before the shell",
+            [running(), ended(JobTimeout)],
+        ),
+        run(SALLOC, "a shell that cannot start", [running()]).env(NO_SHELL),
         run(SRUN, "a command that succeeds", reasons()),
         run(SRUN, "a command that exits with 7", [running()]).inner(7),
         run(
@@ -264,7 +293,15 @@ fn runs() -> Vec<Run> {
             .inner(7),
         run(SBATCH, "SIGINT while it waits", [running()]).interrupt(Waiting(SIGINT)),
         run(SBATCH, "SIGTERM while it waits", [running()]).interrupt(Waiting(SIGTERM)),
-        run(SALLOC, "SIGTERM while it submits the job", []).interrupt(Submitting(SIGTERM)),
+        run(SALLOC, "SIGTERM while it submits the job", [waiting("")])
+            .interrupt(Submitting(SIGTERM)),
+        run(SRUN, "SIGINT while it submits the job", [waiting("")]).interrupt(Submitting(SIGINT)),
+        run(SRUN, "SIGHUP while the job waits, unheard", [queued()])
+            .interrupt(Waiting(SIGHUP))
+            .unheard(),
+        run(SALLOC, "SIGHUP while the shell runs, unheard", [running()])
+            .interrupt(Running(SIGHUP))
+            .unheard(),
         run(SALLOC, "SIGINT while the job waits", [queued()]).interrupt(Waiting(SIGINT)),
         run(SALLOC, "SIGTERM while the job waits", [queued()]).interrupt(Waiting(SIGTERM)),
         run(SALLOC, "SIGHUP while the job waits", [queued()]).interrupt(Waiting(SIGHUP)),
@@ -283,6 +320,10 @@ fn runs() -> Vec<Run> {
         run(SRUN, "SIGTERM while a step runs", [running()])
             .env(IN_A_JOB)
             .interrupt(Running(SIGTERM)),
+        run(PTY, "SIGHUP while a step runs", [running()])
+            .env(IN_A_JOB)
+            .interrupt(Running(SIGHUP)),
+        run(ATTACH, "SIGTERM while the command runs", [running()]).interrupt(Running(SIGTERM)),
     ]
 }
 
@@ -323,15 +364,15 @@ async fn transcript(run: Run) -> String {
         ..Default::default()
     });
     if run.restarts {
-        capture.refuse_next_end_of_job();
+        // Longer than one round of asking takes.
+        capture.refuse_next_ends_of_job(5);
     }
     if run.busy {
         // More often than any run asks.
         (0..100).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));
     }
-    if matches!(run.interrupt, Some(Interrupt::Submitting(_))) {
-        capture.hang_submit_job();
-    }
+    let submitting = matches!(run.interrupt, Some(Interrupt::Submitting(_)));
+    let submission = submitting.then(|| capture.hang_submit_job());
     let busy = matches!(run.interrupt, Some(Interrupt::Running(_)));
     let _never_ends = busy.then(|| capture.gate_next_run_step());
     let (agent, sessions) = mock_agent::spawn().await;
@@ -360,14 +401,20 @@ async fn transcript(run: Run) -> String {
             command.env(variable, script(name, note));
         }
     }
-    let process = command.stderr(Stdio::piped()).spawn().expect("a process");
+    let mut process = command.stderr(Stdio::piped()).spawn().expect("a process");
     if let Some(interrupt) = run.interrupt {
         let pid = Pid::from_raw(process.id().expect("a pid") as i32);
-        let is_pty = run.argv.contains(&"--pty");
-        while !reached(&interrupt, &capture) || is_pty && busy && sessions.session_count() == 0 {
+        let has_terminal = [PTY, ATTACH].contains(&run.argv);
+        while !reached(&interrupt, &capture, has_terminal.then_some(&sessions)) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        if run.unheard {
+            drop(process.stderr.take());
+        }
         nix::sys::signal::kill(pid, interrupt.signal()).expect("a running process");
+        if let Some(submission) = submission {
+            submission.notify_one();
+        }
     }
     let output = process.wait_with_output().await.expect("the process ends");
     let stderr = String::from_utf8(output.stderr).expect("UTF-8");
@@ -400,12 +447,14 @@ async fn transcript(run: Run) -> String {
     format!("{env}{argv} | {}\n{text}    {end}\n", run.what)
 }
 
-fn reached(interrupt: &Interrupt, capture: &StepCapture) -> bool {
-    match interrupt {
-        Interrupt::Submitting(_) => capture.submit_job_calls() > 0,
-        Interrupt::Waiting(_) => capture.get_job_calls() > 1,
+/// `sessions` is for a command that runs in a terminal of its own.
+fn reached(interrupt: &Interrupt, capture: &StepCapture, sessions: Option<&StreamCapture>) -> bool {
+    match (interrupt, sessions) {
+        (Interrupt::Submitting(_), _) => capture.submit_job_calls() > 0,
+        (Interrupt::Waiting(_), _) => capture.get_job_calls() > 1,
+        (Interrupt::Running(_), Some(sessions)) => sessions.session_count() > 0,
         // A shell shows itself by nothing but the keepalive that starts with it.
-        Interrupt::Running(_) => {
+        (Interrupt::Running(_), None) => {
             capture.run_step_calls() > 0 || !capture.keepalive_peers().is_empty()
         }
     }
@@ -465,6 +514,9 @@ async fn child() {
     };
     let argv: Vec<String> = serde_json::from_str(&argv).expect("JSON");
     crate::job_runtime::TEST_POLL_INTERVAL.set(std::time::Duration::from_millis(10));
+    // As `main` does.
+    // SAFETY: the default action runs no code of ours.
+    let _ = unsafe { nix::sys::signal::signal(Signal::SIGPIPE, SigHandler::SigDfl) };
     let ended = match argv[0].as_str() {
         "sbatch" => crate::sbatch::main_with_args(argv).await,
         "salloc" => crate::salloc::main_with_args(argv).await,
