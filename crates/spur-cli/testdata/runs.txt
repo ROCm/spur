@@ -115,6 +115,33 @@ SPUR_JOB_ID=42 srun hostname | a step that succeeds
 SPUR_JOB_ID=42 srun hostname | a step that exits with 7
     srun: step 42.4242 failed with exit code 7
     exit 7
+salloc --immediate | a job that starts in time
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc --immediate | a job that does not start in time
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    Error: job 42 did not start within 1s (--immediate)
+    > CancelJob signal=0 user=alice
+    exit 1
+srun --immediate hostname | a job that does not start in time
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    Error: job 42 did not start within 1s (--immediate)
+    > CancelJob signal=0 user=alice
+    exit 1
+SPUR_JOB_ID=42 srun --immediate hostname | a step that finds no room in time
+    srun: Job 42 step creation temporarily disabled, retrying (Requested nodes are busy)
+    Error: step 42.4242 did not start within 1s (--immediate)
+    > CompleteJobStep step=4242 cancelled
+    exit 1
 salloc --interactive-step | a shell that exits with 3
     salloc: Pending job allocation 42...
     salloc: Nodes n[1-2] are ready for job 42

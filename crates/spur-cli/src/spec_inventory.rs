@@ -101,6 +101,7 @@ fn commands() -> [Command; 3] {
             options: [SHARED, K8S, SALLOC].concat(),
             unpinned: &[
                 "nodefile",
+                "immediate",
                 "interactive_step",
                 "no_interactive_step",
                 "controller",
@@ -115,6 +116,7 @@ fn commands() -> [Command; 3] {
             options: [SHARED, SBATCH_AND_SRUN, SRUN].concat(),
             unpinned: &[
                 "nodefile",
+                "immediate",
                 "container_readonly",
                 "prolog",
                 "epilog",
@@ -240,7 +242,7 @@ fn sample(option: &str) -> (&'static str, &'static [&'static str]) {
         "gpus" | "gpus_per_node" | "gpus_per_task" => ("3", &[]),
         "exclusive" | "label" | "overlap" | "spread_job" | "wait" => ("1", &[]),
         "no_requeue" | "requeue" => ("1", &[]),
-        "time" => ("5", &[]),
+        "time" | "immediate" => ("5", &[]),
         "export" => ("NONE", &[]),
         "chdir" => ("/scratch", &[]),
         "container_image" => ("/images/img.sqsh", &[]),

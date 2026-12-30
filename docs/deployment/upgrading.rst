@@ -55,6 +55,16 @@ the ones that should not apply, and look out for these:
 - ``SBATCH_ARRAY_INX``, ``SBATCH_REQUEUE`` and the container variables:
   ``sbatch --k8s`` is refused with them, as with their options.
 
+Waiting and signals in salloc and srun
+--------------------------------------
+
+- ``salloc`` used to cancel a job that had not started after five minutes. It now
+  waits as long as it takes, as Slurm's does. ``export SALLOC_IMMEDIATE=300``
+  brings the limit back, and ``--immediate`` sets one for a single command.
+- ``SIGTERM`` and ``SIGHUP`` now cancel the job of an ``srun`` or ``salloc``, as
+  Ctrl-C does. Its job used to stay behind. Start a command that should outlive
+  your terminal with ``nohup``. See :ref:`interrupting-jobs`.
+
 Container images of srun
 ------------------------
 

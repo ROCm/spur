@@ -6,8 +6,8 @@ use crate::image::resolve_srun_image;
 use crate::input_env::{self, SRUN};
 use crate::interrupt::{self, CancelsJob, Signals};
 use crate::job_opts::{
-    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
-    MEM_CONFLICT,
+    license_gres, AllocWaitOpts, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
+    CPU_CONFLICT, MEM_CONFLICT,
 };
 use crate::job_runtime::{self, Ended};
 use crate::opt_source::{self, surviving, Source, Sources};
@@ -50,6 +50,9 @@ pub struct SrunArgs {
 
     #[command(flatten)]
     pub resources: ResourceOpts,
+
+    #[command(flatten)]
+    pub wait: AllocWaitOpts,
 
     #[command(flatten)]
     pub process: ProcessOpts,
@@ -321,6 +324,7 @@ fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
         &mut args.placement,
         &mut args.resources,
     )?;
+    input_env::apply_alloc_wait(&SRUN, sources, &mut args.wait)?;
     input_env::apply_process(&SRUN, sources, &mut args.process, &mut args.container);
     apply_str(sources, "cpu_bind", SRUN.cpu_bind, &mut args.cpu_bind);
     apply_str(sources, "gpu_bind", SRUN.gpu_bind, &mut args.gpu_bind);
@@ -901,6 +905,7 @@ async fn dispatch_step(
     let work_dir = params.work_dir;
     let io = params.io;
     let step_mpi = params.mpi;
+    let limit = args.wait.start();
     let ntasks = effective_ntasks(
         args.resources.ntasks,
         args.resources.ntasks_per_node,
@@ -980,14 +985,19 @@ async fn dispatch_step(
                 break resp;
             }
             Err(status) if is_busy_share(&status) => {
-                if let Some(line) = wait.notice(std::time::Instant::now()) {
-                    eprintln!("{line}");
-                }
                 // Stays set through the next RunStep too: a retry launched by
                 // the controller after we gave up would otherwise complete
                 // normally and overwrite the cancel we'd skip.
                 params.waiting_step.store(step_id as u64, Ordering::SeqCst);
-                tokio::time::sleep(busy_step_delay(&mut wait)).await;
+                if limit.is_over() {
+                    abandon_step(client, job_id, step_id, params.user).await;
+                    params.waiting_step.store(NO_WAITING_STEP, Ordering::SeqCst);
+                    anyhow::bail!("step {job_id}.{step_id} {limit}");
+                }
+                if let Some(line) = wait.notice(std::time::Instant::now()) {
+                    eprintln!("{line}");
+                }
+                tokio::time::sleep(limit.cap(busy_step_delay(&mut wait))).await;
             }
             Err(status) => {
                 // Only a never-launched refusal is safe to abandon; anything else may
@@ -1244,8 +1254,16 @@ async fn run_standalone_srun(
         "srun",
     );
 
-    let running =
-        job_runtime::wait_for_start(&mut client, &args.controller, job_id, "srun").await?;
+    let limit = args.wait.start();
+    let running = job_runtime::wait_for_start(
+        &mut client,
+        &args.controller,
+        job_id,
+        &submit_user,
+        "srun",
+        &limit,
+    )
+    .await?;
     eprintln!("srun: job {} running on {}", job_id, running.nodelist);
 
     let known_owner = (!running.user.is_empty()).then_some(running.user.as_str());

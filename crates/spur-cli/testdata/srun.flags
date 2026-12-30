@@ -28,6 +28,7 @@ gpus: -G --gpus values=1 repeat=last-wins | GPUs total across the job (e.g., "4"
 gpus_per_node: --gpus-per-node values=1 repeat=last-wins | GPUs per node
 gpus_per_task: --gpus-per-task values=1 repeat=last-wins | GPUs per task
 gres: --gres values=1 split=, repeat=last-wins | Generic resources (e.g., "gpu:4", "gpu:mi300x:8")
+immediate: -I --immediate values=0..=1 repeat=last-wins needs-equals | Give up if the resources are not available within SECONDS, or one second if none are given. 0 waits as long as it takes, as without this option
 input: -i --input values=1 repeat=last-wins | Stdin file path
 job_name: -J --job-name values=1 repeat=last-wins | Job name
 jobid: --jobid values=1 repeat=last-wins | Attach to a running job (for --overlap exec-into-job)

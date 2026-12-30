@@ -33,6 +33,8 @@ struct Run {
     history: Vec<Answer>,
     /// The exit status of the shell that salloc starts, or of the step that srun runs.
     inner: i32,
+    /// The job never has room for the step.
+    busy: bool,
     interrupt: Option<Interrupt>,
 }
 
@@ -58,6 +60,8 @@ const SALLOC: &[&str] = &["salloc"];
 const SRUN: &[&str] = &["srun", "hostname"];
 const PTY: &[&str] = &["srun", "--pty", "bash"];
 const SHELL_ON_NODE: &[&str] = &["salloc", "--interactive-step"];
+const SALLOC_NOW: &[&str] = &["salloc", "--immediate"];
+const SRUN_NOW: &[&str] = &["srun", "--immediate", "hostname"];
 const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
 const IN_A_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "42")];
 
@@ -68,6 +72,7 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
         what,
         history: history.into(),
         inner: 0,
+        busy: false,
         interrupt: None,
     }
 }
@@ -75,6 +80,10 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
 impl Run {
     fn inner(self, inner: i32) -> Self {
         Self { inner, ..self }
+    }
+
+    fn busy(self) -> Self {
+        Self { busy: true, ..self }
     }
 
     fn env(self, env: &'static [(&'static str, &'static str)]) -> Self {
@@ -182,6 +191,16 @@ fn runs() -> Vec<Run> {
         run(SRUN, "a step that exits with 7", [running()])
             .env(IN_A_JOB)
             .inner(7),
+        run(
+            SALLOC_NOW,
+            "a job that starts in time",
+            [queued(), running()],
+        ),
+        run(SALLOC_NOW, "a job that does not start in time", [queued()]),
+        run(SRUN_NOW, "a job that does not start in time", [queued()]),
+        run(SRUN_NOW, "a step that finds no room in time", [running()])
+            .env(IN_A_JOB)
+            .busy(),
         run(SHELL_ON_NODE, "a shell that exits with 3", [running()]).inner(3),
         run(PTY, "a command that exits with 7", [running()]).inner(7),
         run(PTY, "a step that exits with 7", [running()])
@@ -246,6 +265,10 @@ async fn transcript(run: Run) -> String {
         exit_code: run.inner,
         ..Default::default()
     });
+    if run.busy {
+        // More often than any run asks.
+        (0..100).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));
+    }
     if matches!(run.interrupt, Some(Interrupt::Submitting(_))) {
         capture.hang_submit_job();
     }
@@ -314,10 +337,12 @@ fn requests(capture: &StepCapture) -> Vec<String> {
         let (signal, user) = (cancel.signal, cancel.user);
         format!("> CancelJob signal={signal} user={user}")
     });
+    let steps = capture.cancelled_step_calls().into_iter();
+    let steps = steps.map(|step| format!("> CompleteJobStep step={step} cancelled"));
     let completions = capture.complete_job_calls().into_iter();
     let completions = completions
         .map(|(_, exit_code, user)| format!("> CompleteJob exit_code={exit_code} user={user}"));
-    cancels.chain(completions).collect()
+    cancels.chain(steps).chain(completions).collect()
 }
 
 /// `argv` as a process that knows only `controller`: this test binary, running only [`child`].

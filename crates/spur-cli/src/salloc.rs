@@ -5,7 +5,7 @@ use crate::clap_exit::usage_error;
 use crate::export_env::without_credentials;
 use crate::input_env::{self, SALLOC};
 use crate::interrupt::{CancelsJob, Signals};
-use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
+use crate::job_opts::{AllocWaitOpts, JobOpts, PlacementOpts, ResourceOpts};
 use crate::job_runtime;
 use crate::opt_source::{self, Source, Sources};
 use crate::submitter::{self, Submitter};
@@ -17,8 +17,6 @@ use spur_core::spur_env::SpurEnv;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, JobInfo, JobSpec, SubmitJobRequest};
 use std::io::IsTerminal;
-
-const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Allocate resources for an interactive job.
 #[derive(Parser, Debug)]
@@ -37,6 +35,9 @@ pub struct SallocArgs {
 
     #[command(flatten)]
     pub resources: ResourceOpts,
+
+    #[command(flatten)]
+    pub wait: AllocWaitOpts,
 
     /// Mount the node's credential mint socket into the container of each
     /// `srun --container-image` step in this allocation, so a nested srun there
@@ -129,13 +130,16 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         "salloc",
     );
 
-    let start = job_runtime::wait_for_start(&mut client, &controller, job_id, "salloc");
-    let Ok(job_info) = tokio::time::timeout(START_TIMEOUT, start).await else {
-        eprintln!("salloc: timed out waiting for job {job_id} to start");
-        job_runtime::cancel(&mut client, &controller, job_id, &submit_user, "salloc").await;
-        std::process::exit(1);
-    };
-    let job_info = job_info?;
+    let limit = args.wait.start();
+    let job_info = job_runtime::wait_for_start(
+        &mut client,
+        &controller,
+        job_id,
+        &submit_user,
+        "salloc",
+        &limit,
+    )
+    .await?;
 
     let nodelist = &job_info.nodelist;
     eprintln!("salloc: Nodes {} are ready for job {}", nodelist, job_id);
@@ -322,7 +326,8 @@ fn resolve_salloc_env(sources: &mut Sources, args: &mut SallocArgs) -> Result<()
         &mut args.job,
         &mut args.placement,
         &mut args.resources,
-    )
+    )?;
+    input_env::apply_alloc_wait(&SALLOC, sources, &mut args.wait)
 }
 
 #[cfg(test)]

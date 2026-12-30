@@ -12,6 +12,8 @@ use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobState};
 use tonic::{Code, Status};
 
+use crate::job_opts::StartLimit;
+
 pub(crate) type Controller = SlurmControllerClient<spur_client::auth::AuthChannel>;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -85,12 +87,15 @@ impl fmt::Display for Ended {
     }
 }
 
-/// Waits until the job has its nodes, and says why it does not have them yet.
+/// Waits until the job has its nodes, and says why it does not have them yet. A job that still
+/// waits for resources when `limit` is over is cancelled.
 pub(crate) async fn wait_for_start(
     client: &mut Controller,
     controllers: &str,
     job_id: u32,
+    submit_user: &str,
     tool: &str,
+    limit: &StartLimit,
 ) -> Result<JobInfo> {
     let mut watch = Watch::new(client, controllers, job_id, tool);
     let mut reason = String::new();
@@ -103,10 +108,19 @@ pub(crate) async fn wait_for_start(
         if state == JobState::JobRunning && !job.nodelist.is_empty() {
             return Ok(job);
         }
+        if state != JobState::JobPending {
+            continue;
+        }
         let news = !matches!(job.state_reason.as_str(), "" | "None") && job.state_reason != reason;
-        if state == JobState::JobPending && news {
+        if news {
             reason = job.state_reason;
             eprintln!("{tool}: job {job_id} pending ({reason})");
+        }
+        // Only an answer counts: while no controller gives one, the job could not be cancelled.
+        if limit.is_over() {
+            eprintln!("{tool}: cancelling job {job_id}...");
+            cancel(watch.client, controllers, job_id, submit_user, tool).await;
+            bail!("job {job_id} {limit}");
         }
     }
 }
@@ -381,6 +395,39 @@ mod tests {
             JobRequeued,
         ] {
             assert_eq!(Ended::of(state, &JobInfo::default()), None, "{state:?}");
+        }
+    }
+
+    /// `--immediate` asks for resources, which a job that is being dispatched has.
+    #[tokio::test]
+    async fn only_a_job_without_resources_is_given_up_when_the_time_is_over() {
+        let look = |state: JobState, nodelist: &str| {
+            Ok(JobInfo {
+                state: state.into(),
+                nodelist: nodelist.into(),
+                user: "alice".into(),
+                ..Default::default()
+            })
+        };
+        let running = || look(JobState::JobRunning, "n1");
+        let dispatched = || look(JobState::JobRunning, "");
+        let queued = || look(JobState::JobPending, "");
+        for (looks, cancels) in [
+            (vec![running()], 0),
+            (vec![dispatched(), running()], 0),
+            (vec![queued(), running()], 1),
+            (vec![dispatched(), queued(), running()], 1),
+        ] {
+            TEST_POLL_INTERVAL.set(Duration::from_millis(1));
+            let (addr, capture) = mock_controller::spawn().await;
+            capture.set_get_job_script(looks);
+            let mut client = mock_controller::client(addr).await;
+            let controllers = addr.to_string();
+            let limit = StartLimit::over();
+            let started =
+                wait_for_start(&mut client, &controllers, 3, "uday", "srun", &limit).await;
+            assert_eq!(started.is_err() as usize, cancels);
+            assert_eq!(capture.cancel_job_requests().len(), cancels);
         }
     }
 

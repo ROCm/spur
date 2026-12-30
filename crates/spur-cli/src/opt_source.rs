@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use anyhow::{bail, Result};
+use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
 
@@ -104,14 +105,57 @@ pub(crate) fn parse<A>(argv: &[impl AsRef<str>]) -> clap::error::Result<(A, Sour
 where
     A: CommandFactory + FromArgMatches,
 {
-    let matches = A::command().try_get_matches_from(argv.iter().map(AsRef::as_ref))?;
-    Ok((A::from_arg_matches(&matches)?, Sources::of::<A>(&matches)))
+    let mut argv: Vec<String> = argv.iter().map(|arg| arg.as_ref().to_owned()).collect();
+    loop {
+        let error = match A::command().try_get_matches_from(&argv) {
+            Ok(matches) => return Ok((A::from_arg_matches(&matches)?, Sources::of::<A>(&matches))),
+            Err(error) => error,
+        };
+        // clap stops at the first option it does not know, so never at a word of the command.
+        let attached = argv.iter_mut().find(|arg| is_attached_immediate(arg));
+        match attached {
+            Some(arg) if error.kind() == ErrorKind::UnknownArgument => arg.insert(2, '='),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Slurm's `-I60`, which clap reads as three options and only takes as `-I=60`.
+fn is_attached_immediate(arg: &str) -> bool {
+    let seconds = arg.strip_prefix("-I").unwrap_or_default();
+    !seconds.is_empty() && seconds.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sbatch::SbatchArgs;
+    use crate::srun::SrunArgs;
+
+    /// Slurm spells the short form `-I60`. What follows the command is the command's own.
+    #[test]
+    fn immediate_takes_only_seconds_that_are_attached() {
+        for (line, seconds, command) in [
+            ("srun true", None, "true"),
+            ("srun -I true", Some(1), "true"),
+            ("srun -I 60", Some(1), "60"),
+            ("srun --immediate true", Some(1), "true"),
+            ("srun --immediate=60 true", Some(60), "true"),
+            ("srun -I60 true", Some(60), "true"),
+            ("srun -I5 -I60 true", Some(60), "true"),
+            ("srun grep -I5 x", None, "grep -I5 x"),
+            ("srun -I60 grep -I5 x", Some(60), "grep -I5 x"),
+        ] {
+            let argv: Vec<&str> = line.split(' ').collect();
+            let (args, _) = parse::<SrunArgs>(&argv).expect(line);
+            let parsed = (args.wait.immediate, args.command.join(" "));
+            assert_eq!(parsed, (seconds, command.to_owned()), "{line}");
+        }
+        for line in ["srun -Isoon true", "srun -I60 --bogus true -I5"] {
+            let argv: Vec<&str> = line.split(' ').collect();
+            parse::<SrunArgs>(&argv).expect_err(line);
+        }
+    }
 
     fn sources(argv: &[&str]) -> Sources {
         parse::<SbatchArgs>(argv).expect("valid arguments").1

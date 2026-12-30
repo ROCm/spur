@@ -113,6 +113,11 @@ Common options:
    * - ``--error``
      - ``-e``
      - File for stderr.
+   * - ``--immediate``
+     - ``-I``
+     - Give up if the resources are not available within one second, or within
+       the seconds you give: ``--immediate=60`` or ``-I60``, without a space. See
+       :ref:`immediate`.
    * - ``--jobid``
      -
      - Target a running job (use with ``--overlap``).
@@ -142,8 +147,8 @@ Interactive Allocation — ``salloc``
 ------------------------------------
 
 ``spur alloc`` (Slurm ``salloc``) requests an interactive allocation, waits for
-it to start (up to 300 seconds), then spawns your ``$SHELL`` with the allocation
-environment exported (``SPUR_JOB_ID``, ``SPUR_JOB_USER``, ``SPUR_NODELIST``,
+it to start, then spawns your ``$SHELL`` with the allocation environment
+exported (``SPUR_JOB_ID``, ``SPUR_JOB_USER``, ``SPUR_NODELIST``,
 ``SPUR_NNODES``, ``SPUR_NTASKS``, ``SPUR_CPUS_PER_TASK``, the
 partition/account/QOS variables, and their ``SLURM_*`` twins). When you exit the
 shell, the allocation is released. To cancel it, see :ref:`interrupting-jobs`.
@@ -419,6 +424,27 @@ Limitations:
   its session (for example the first node's ``spurd`` is down for longer than
   ``salloc``'s reconnect attempts), it releases the allocation. With the shell
   on the submit host, losing an ``srun --pty`` costs only that terminal.
+
+.. _immediate:
+
+Limiting the Wait
+-----------------
+
+``srun`` and ``salloc`` wait for resources as long as it takes. With
+``-I``/``--immediate`` they give up after one second, or after the seconds you
+give:
+
+.. code-block:: bash
+
+   salloc -N2 --immediate=600 || echo "no nodes within ten minutes"
+
+A job that still waits in the queue by then is cancelled, and the command exits
+with 1. Once a job has its nodes, preparing them may take longer than that.
+Inside an allocation, ``srun --immediate`` limits how long a step waits for its
+share of the job (see :ref:`step-own-share`), and the job goes on.
+
+``--immediate=0`` is the same as leaving the option out, for a shell that sets
+``SALLOC_IMMEDIATE`` or ``SLURM_IMMEDIATE``.
 
 .. _interrupting-jobs:
 

@@ -129,6 +129,7 @@ Option                  ``sbatch``                               ``salloc``     
 ``--gpus-per-node``     ``SBATCH_GPUS_PER_NODE``                 ``SALLOC_GPUS_PER_NODE``  ``SLURM_GPUS_PER_NODE``
 ``--gpus-per-task``     ``SBATCH_GPUS_PER_TASK``                 ``SALLOC_GPUS_PER_TASK``  ``SLURM_GPUS_PER_TASK``
 ``--gres``              ``SBATCH_GRES``                          ``SALLOC_GRES``           ``SLURM_GRES``
+``--immediate``         \                                        ``SALLOC_IMMEDIATE``      ``SLURM_IMMEDIATE``
 ``--input``             \                                        \                         ``SRUN_INPUT``
 ``--job-name``          ``SBATCH_JOB_NAME``                      \                         ``SLURM_JOB_NAME``
 ``--label``             \                                        \                         ``SLURM_LABELIO``
