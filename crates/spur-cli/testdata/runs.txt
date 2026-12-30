@@ -113,7 +113,7 @@ srun hostname | a job the controller does not know
 SPUR_JOB_ID=42 srun hostname | a step that succeeds
     exit 0
 SPUR_JOB_ID=42 srun hostname | a step that exits with 7
-    srun: job 42 failed with exit code 7
+    srun: step 42.4242 failed with exit code 7
     exit 7
 salloc --interactive-step | a shell that exits with 3
     salloc: Pending job allocation 42...

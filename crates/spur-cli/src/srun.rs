@@ -360,6 +360,7 @@ fn resolve_io_paths(args: &SrunArgs) -> ResolvedIoPaths {
 
 #[derive(Debug)]
 struct StepDispatchResult {
+    step_id: u32,
     exit_code: i32,
 }
 
@@ -1034,6 +1035,7 @@ async fn dispatch_step(
     }
 
     Ok(StepDispatchResult {
+        step_id,
         exit_code: resp.exit_code,
     })
 }
@@ -1305,13 +1307,8 @@ async fn run_standalone_srun(
             Err(_) => 1,
         };
         release_srun_allocation(&mut client, job_id, &owner, exit_code).await;
-        finish(
-            job_id,
-            Ended::exited(dispatch_result?.exit_code),
-            hooks,
-            work_dir,
-        )
-        .await;
+        let ended = Ended::exited(dispatch_result?.exit_code);
+        finish(&format!("job {job_id}"), ended, hooks, work_dir).await;
     }
 
     let output_streamed = if io.stdout.is_empty() {
@@ -1324,7 +1321,7 @@ async fn run_standalone_srun(
     if has_output && !output_streamed && io.stdout.is_empty() {
         print_job_output(work_dir, &io.stdout, job_id).await;
     }
-    finish(job_id, ended, hooks, work_dir).await
+    finish(&format!("job {job_id}"), ended, hooks, work_dir).await
 }
 
 /// Client-side output path resolution, mirroring the agent's logic.
@@ -1591,11 +1588,11 @@ async fn run_srun_epilog(hooks: &HooksConfig, work_dir: &str) {
     }
 }
 
-/// Ends srun the way its job or step ended.
-async fn finish(job_id: u32, ended: Ended, hooks: &HooksConfig, work_dir: &str) -> ! {
+/// Ends srun the way `what`, its job or step, ended.
+async fn finish(what: &str, ended: Ended, hooks: &HooksConfig, work_dir: &str) -> ! {
     run_srun_epilog(hooks, work_dir).await;
     if ended.state != JobState::JobCompleted {
-        eprintln!("srun: job {job_id} {ended}");
+        eprintln!("srun: {what} {ended}");
     }
     std::process::exit(ended.exit_status());
 }
@@ -2095,13 +2092,9 @@ async fn run_as_step(
     let dispatch_result =
         dispatch_step_cancellable(&mut client, job_id, &step_params, false).await?;
 
-    finish(
-        job_id,
-        Ended::exited(dispatch_result.exit_code),
-        hooks,
-        work_dir,
-    )
-    .await
+    let StepDispatchResult { step_id, exit_code } = dispatch_result;
+    let step = format!("step {job_id}.{step_id}");
+    finish(&step, Ended::exited(exit_code), hooks, work_dir).await
 }
 
 fn load_hooks_config() -> HooksConfig {
