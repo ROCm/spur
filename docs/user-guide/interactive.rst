@@ -123,7 +123,8 @@ Common options:
        :ref:`immediate`.
    * - ``--jobid``
      -
-     - Target a running job (use with ``--overlap``).
+     - Target a running job (use with ``--overlap``). The srun prolog and epilog
+       run as for any other ``srun``.
    * - ``--overlap``
      -
      - Share resources with the targeted job's existing steps.

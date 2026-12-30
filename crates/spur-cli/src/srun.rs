@@ -169,54 +169,23 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let step_mode = args.jobid.or(surrounding_job).is_some();
     validate_step_constraints(args.placement.constraint.as_deref(), step_mode)?;
 
-    // --jobid routing: two distinct use cases share --jobid.
-    //
-    // (a) Interactive attach: `srun --jobid=<id> [--overlap] [--pty] [cmd]`
-    //     A user attaching to a running job. Routes to the PTY path, which
-    //     creates a single-task, overlap step in the job's allocation.
-    //
-    // (b) Daemon placement: `srun --jobid=<id> --external-launcher -N<n> prted`
-    //     PRRTE's plm:slurm placing orted daemons across the allocation.
-    //     Routes to the step dispatch path, which creates a multi-task,
-    //     multi-node step honoring -N/--ntasks/--ntasks-per-node.
-    //
-    // --external-launcher is the distinguishing signal: PRRTE always passes
-    // it, regular users never do. Without it, --jobid stays on the PTY path
-    // to preserve the existing interactive-attach behavior (and its env
-    // isolation properties — the PTY path does not inherit daemon env).
-    if let Some(job_id) = args.jobid {
-        if !args.external_launcher {
-            refuse_typed_jobid_attach(&args, &sources)?;
-            let warnings = step_unsupported_warnings(&args)
-                .into_iter()
-                .chain(pty_step_unsupported_warnings(&args, &sources));
-            for warning in warnings {
-                eprintln!("{warning}");
-            }
-            let node = first_node(args.placement.nodelist.as_deref().unwrap_or_default());
-            let channel = spur_client::auth::connect(&args.controller)
-                .await
-                .context("cannot connect to controller")?;
-            let mut ctrl = spur_proto::controller_client(channel);
-            let job = ctrl
-                .get_job(GetJobRequest { job_id })
-                .await
-                .context("failed to get job info")?
-                .into_inner();
-            let known_owner = (!job.user.is_empty()).then_some(job.user.as_str());
-            let user = crate::interactive::job_caller_user(&mut ctrl, job_id, known_owner).await?;
-            let exit_code = run_interactive_pty(
-                &mut ctrl,
-                job_id,
-                args.command.clone(),
-                node,
-                &user,
-                container_spec_from_srun_args(&args),
-                PtySession::Extra,
-            )
-            .await?;
-            std::process::exit(exit_code);
-        }
+    // Resolve hooks: CLI flags override config file
+    let mut hooks = load_hooks_config();
+    if let Some(ref prolog) = args.prolog {
+        hooks.srun_prolog = Some(prolog.clone());
+    }
+    if let Some(ref epilog) = args.epilog {
+        hooks.srun_epilog = Some(epilog.clone());
+    }
+    let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir);
+
+    // Two uses share --jobid. A user attaches to a running job, in a terminal of its own that does
+    // not take over srun's environment. With --external-launcher, PRRTE's plm:slurm places its
+    // daemons across the allocation, as a step that honors -N/--ntasks/--ntasks-per-node.
+    if let Some(job_id) = args.jobid.filter(|_| !args.external_launcher) {
+        // Only the hooks need the directory, and they do without.
+        let work_dir = work_dir.unwrap_or_default();
+        return attach(&args, &sources, job_id, &hooks, &work_dir).await;
     }
 
     if args.mpi.as_deref() == Some("list") {
@@ -234,37 +203,11 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         std::process::exit(1);
     }
 
-    // Resolve hooks: CLI flags override config file
-    let mut hooks = load_hooks_config();
-    if let Some(ref prolog) = args.prolog {
-        hooks.srun_prolog = Some(prolog.clone());
-    }
-    if let Some(ref epilog) = args.epilog {
-        hooks.srun_epilog = Some(epilog.clone());
-    }
-
-    let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir)?;
-
-    // SrunProlog: run locally before dispatching
-    if let Some(ref srun_prolog) = hooks.srun_prolog {
-        let ctx = srun_hook_context("prolog_srun", &work_dir);
-        spur_core::hooks::run_hook(srun_prolog, &ctx)
-            .await
-            .context("SrunProlog failed — step not dispatched")?;
-    }
-
-    // --jobid + --external-launcher: daemon placement inside the referenced
-    // allocation. PRRTE's plm:slurm sends this to fan daemons across nodes.
-    if let Some(job_id) = args.jobid {
-        debug_assert!(
-            args.external_launcher,
-            "--jobid without --external-launcher should have taken the PTY path above"
-        );
-        return run_as_step(&args, &sources, job_id, &hooks, &work_dir, &resolved_mpi).await;
-    }
-
-    // Step mode: if running inside an allocation, create a step instead of a new job
-    if let Some(job_id) = surrounding_job {
+    let work_dir = work_dir?;
+    let step_of = args.jobid.or(surrounding_job);
+    // A job of its own has no number yet.
+    run_srun_prolog(&hooks, step_of.unwrap_or(0), &work_dir).await?;
+    if let Some(job_id) = step_of {
         return run_as_step(&args, &sources, job_id, &hooks, &work_dir, &resolved_mpi).await;
     }
 
@@ -277,6 +220,49 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         &submit_line,
     )
     .await
+}
+
+/// `srun --jobid`: runs the command in a job that is already running, in a terminal of its own.
+async fn attach(
+    args: &SrunArgs,
+    sources: &Sources,
+    job_id: u32,
+    hooks: &HooksConfig,
+    work_dir: &str,
+) -> Result<()> {
+    refuse_typed_jobid_attach(args, sources)?;
+    let warnings = step_unsupported_warnings(args)
+        .into_iter()
+        .chain(pty_step_unsupported_warnings(args, sources));
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    let node = first_node(args.placement.nodelist.as_deref().unwrap_or_default());
+    let channel = spur_client::auth::connect(&args.controller)
+        .await
+        .context("cannot connect to controller")?;
+    let mut ctrl = spur_proto::controller_client(channel);
+    let job = ctrl
+        .get_job(GetJobRequest { job_id })
+        .await
+        .context("failed to get job info")?
+        .into_inner();
+    let known_owner = (!job.user.is_empty()).then_some(job.user.as_str());
+    let user = crate::interactive::job_caller_user(&mut ctrl, job_id, known_owner).await?;
+    run_srun_prolog(hooks, job_id, work_dir).await?;
+    let result = run_interactive_pty(
+        &mut ctrl,
+        job_id,
+        args.command.clone(),
+        node,
+        &user,
+        container_spec_from_srun_args(args),
+        PtySession::Extra,
+    )
+    .await;
+    // Runs before `?` so a failed session still pairs the prolog.
+    run_srun_epilog(hooks, job_id, work_dir).await;
+    std::process::exit(result?);
 }
 
 fn validate_step_constraints(constraint: Option<&str>, step_mode: bool) -> Result<()> {
@@ -1266,7 +1252,7 @@ async fn run_standalone_srun(
         .await;
         conclude_pty_session(&mut client, &args.controller, job_id, &owner, &result).await;
         // SrunProlog already ran for this invocation; pair it.
-        run_srun_epilog(hooks, work_dir).await;
+        run_srun_epilog(hooks, job_id, work_dir).await;
         std::process::exit(result?);
     }
 
@@ -1298,7 +1284,7 @@ async fn run_standalone_srun(
         let controllers = &args.controller;
         job_runtime::complete(&mut client, controllers, job_id, &owner, exit_code, "srun").await;
         let ended = Ended::exited(dispatch_result?.exit_code);
-        finish(&format!("job {job_id}"), ended, hooks, work_dir).await;
+        finish(job_id, None, ended, hooks, work_dir).await;
     }
 
     let output_streamed = if io.stdout.is_empty() {
@@ -1311,7 +1297,7 @@ async fn run_standalone_srun(
     if has_output && !output_streamed && io.stdout.is_empty() {
         print_job_output(&output_path("", job_id, &running, work_dir)).await;
     }
-    finish(&format!("job {job_id}"), ended, hooks, work_dir).await
+    finish(job_id, None, ended, hooks, work_dir).await
 }
 
 /// The file that `pattern` names for the job, as the agent names it for a batch job.
@@ -1563,21 +1549,40 @@ async fn single_step_node(
     }
 }
 
-async fn run_srun_epilog(hooks: &HooksConfig, work_dir: &str) {
+async fn run_srun_prolog(hooks: &HooksConfig, job_id: u32, work_dir: &str) -> Result<()> {
+    let Some(ref srun_prolog) = hooks.srun_prolog else {
+        return Ok(());
+    };
+    let ctx = srun_hook_context("prolog_srun", job_id, work_dir);
+    spur_core::hooks::run_hook(srun_prolog, &ctx)
+        .await
+        .context("SrunProlog failed — step not dispatched")
+}
+
+async fn run_srun_epilog(hooks: &HooksConfig, job_id: u32, work_dir: &str) {
     let Some(ref srun_epilog) = hooks.srun_epilog else {
         return;
     };
-    let ctx = srun_hook_context("epilog_srun", work_dir);
+    let ctx = srun_hook_context("epilog_srun", job_id, work_dir);
     if let Err(e) = spur_core::hooks::run_hook(srun_epilog, &ctx).await {
         eprintln!("srun: warning: SrunEpilog failed: {}", e);
     }
 }
 
-/// Ends srun the way `what`, its job or step, ended.
-async fn finish(what: &str, ended: Ended, hooks: &HooksConfig, work_dir: &str) -> ! {
-    run_srun_epilog(hooks, work_dir).await;
+/// Ends srun the way its step ended, or without one its job.
+async fn finish(
+    job_id: u32,
+    step_id: Option<u32>,
+    ended: Ended,
+    hooks: &HooksConfig,
+    work_dir: &str,
+) -> ! {
+    run_srun_epilog(hooks, job_id, work_dir).await;
     if ended.state != JobState::JobCompleted {
-        eprintln!("srun: {what} {ended}");
+        match step_id {
+            Some(step_id) => eprintln!("srun: step {job_id}.{step_id} {ended}"),
+            None => eprintln!("srun: job {job_id} {ended}"),
+        }
     }
     std::process::exit(ended.exit_status());
 }
@@ -2040,7 +2045,7 @@ async fn run_as_step(
         )
         .await;
         // Runs before `?` so a failed session still pairs the prolog.
-        run_srun_epilog(hooks, work_dir).await;
+        run_srun_epilog(hooks, job_id, work_dir).await;
         std::process::exit(result?);
     }
 
@@ -2076,8 +2081,8 @@ async fn run_as_step(
         dispatch_step_cancellable(&mut client, job_id, &step_params, false).await?;
 
     let StepDispatchResult { step_id, exit_code } = dispatch_result;
-    let step = format!("step {job_id}.{step_id}");
-    finish(&step, Ended::exited(exit_code), hooks, work_dir).await
+    let ended = Ended::exited(exit_code);
+    finish(job_id, Some(step_id), ended, hooks, work_dir).await
 }
 
 fn load_hooks_config() -> HooksConfig {
@@ -2088,9 +2093,13 @@ fn load_mpi_config() -> spur_core::config::MpiConfig {
     spur_client::spur_config::load_spur_config().mpi
 }
 
-fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::HookContext {
+fn srun_hook_context(
+    script_context: &str,
+    job_id: u32,
+    work_dir: &str,
+) -> spur_core::hooks::HookContext {
     spur_core::hooks::HookContext {
-        job_id: crate::interactive::surrounding_job().unwrap_or(0),
+        job_id,
         work_dir: work_dir.to_string(),
         uid: nix::unistd::getuid().as_raw(),
         gid: nix::unistd::getgid().as_raw(),

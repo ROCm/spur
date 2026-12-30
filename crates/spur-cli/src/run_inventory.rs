@@ -37,6 +37,8 @@ struct Run {
     busy: bool,
     /// The controller restarts before the job ends.
     restarts: bool,
+    /// srun has a prolog and an epilog.
+    hooks: bool,
     interrupt: Option<Interrupt>,
 }
 
@@ -61,11 +63,13 @@ const SBATCH: &[&str] = &["sbatch", "--wait", "--wrap=true"];
 const SALLOC: &[&str] = &["salloc"];
 const SRUN: &[&str] = &["srun", "hostname"];
 const PTY: &[&str] = &["srun", "--pty", "bash"];
+const ATTACH: &[&str] = &["srun", "--jobid=42", "--overlap", "bash"];
 const SHELL_ON_NODE: &[&str] = &["salloc", "--interactive-step"];
 const SALLOC_NOW: &[&str] = &["salloc", "--immediate"];
 const SRUN_NOW: &[&str] = &["srun", "--immediate", "hostname"];
 const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
 const IN_A_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "42")];
+const IN_ANOTHER_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "7")];
 const IN_A_JOB_FOR_SLURM: &[(&str, &str)] = &[("SLURM_JOB_ID", "42")];
 
 fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answer; N]) -> Run {
@@ -77,6 +81,7 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
         inner: 0,
         busy: false,
         restarts: false,
+        hooks: false,
         interrupt: None,
     }
 }
@@ -93,6 +98,13 @@ impl Run {
     fn restarts(self) -> Self {
         let restarts = true;
         Self { restarts, ..self }
+    }
+
+    fn hooks(self) -> Self {
+        Self {
+            hooks: true,
+            ..self
+        }
     }
 
     fn env(self, env: &'static [(&'static str, &'static str)]) -> Self {
@@ -215,6 +227,18 @@ fn runs() -> Vec<Run> {
         run(SRUN, "a step that exits with 7", [running()])
             .env(IN_A_JOB_FOR_SLURM)
             .inner(7),
+        run(SRUN, "a command with hooks", [running()]).hooks(),
+        run(SRUN, "a step with hooks", [running()])
+            .env(IN_A_JOB)
+            .hooks(),
+        run(
+            ATTACH,
+            "a command with hooks, from another job",
+            [running()],
+        )
+        .env(IN_ANOTHER_JOB)
+        .inner(7)
+        .hooks(),
         run(
             SALLOC_NOW,
             "a job that starts in time",
@@ -308,15 +332,25 @@ async fn transcript(run: Run) -> String {
         false => ScriptedSession::Exit(run.inner),
     }]);
     let dir = tempfile::tempdir().expect("a directory");
-    let shell = dir.path().join("shell");
+    let script = |name: &str, body: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&path, executable).expect("executable");
+        path
+    };
     let pause = if busy { "sleep 1" } else { "" };
-    let script = format!("#!/bin/sh\n{pause}\nexit {}\n", run.inner);
-    std::fs::write(&shell, script).expect("a shell");
-    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    std::fs::set_permissions(&shell, executable).expect("executable");
+    let shell = script("shell", format!("{pause}\nexit {}", run.inner));
 
     let mut command = command(run.argv, controller);
     command.env("SHELL", &shell).envs(run.env.iter().copied());
+    let hook_log = dir.path().join("hooks");
+    if run.hooks {
+        for (name, variable) in [("prolog", "SPUR_PROLOG"), ("epilog", "SPUR_EPILOG")] {
+            let note = format!("echo \"$ {name} job=$SPUR_JOB_ID\" >> {hook_log:?}");
+            command.env(variable, script(name, note));
+        }
+    }
     let process = command.stderr(Stdio::piped()).spawn().expect("a process");
     if let Some(interrupt) = run.interrupt {
         let pid = Pid::from_raw(process.id().expect("a pid") as i32);
@@ -338,7 +372,9 @@ async fn transcript(run: Run) -> String {
         Some(signal) => format!("killed by signal {signal}"),
         None => format!("exit {}", output.status.code().unwrap_or_default()),
     };
+    let hooks = std::fs::read_to_string(hook_log).unwrap_or_default();
     let text = lines
+        .chain(hooks.lines().map(str::to_owned))
         .chain(requests(&capture))
         .map(|line| format!("    {line}\n"))
         .collect::<String>();

@@ -130,6 +130,21 @@ SPUR_JOB_ID=42 srun hostname | a step that exits with 7
 SLURM_JOB_ID=42 srun hostname | a step that exits with 7
     srun: step 42.4242 failed with exit code 7
     exit 7
+srun hostname | a command with hooks
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    $ prolog job=0
+    $ epilog job=42
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+SPUR_JOB_ID=42 srun hostname | a step with hooks
+    $ prolog job=42
+    $ epilog job=42
+    exit 0
+SPUR_JOB_ID=7 srun --jobid=42 --overlap bash | a command with hooks, from another job
+    $ prolog job=42
+    $ epilog job=42
+    exit 7
 salloc --immediate | a job that starts in time
     salloc: Pending job allocation 42...
     salloc: job 42 pending (Resources)
