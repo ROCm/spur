@@ -214,6 +214,7 @@ pub async fn open_interactive_session(
     overlap: bool,
     user: &str,
     container: Option<spur_proto::proto::ContainerSpec>,
+    env: HashMap<String, String>,
     execution_credential: String,
 ) -> std::result::Result<InteractiveSessionHandle, tonic::Status> {
     // Non-TTY stdin (script, pipe, redirect) closes the input stream on EOF, not
@@ -228,7 +229,7 @@ pub async fn open_interactive_session(
             pty: true,
             winsize: Some(winsize),
             argv,
-            env: HashMap::new(),
+            env,
             user: user.to_string(),
             container,
             non_interactive,
@@ -362,6 +363,7 @@ pub async fn run_interactive_session(
         overlap,
         user,
         None,
+        HashMap::new(),
         String::new(),
     )
     .await

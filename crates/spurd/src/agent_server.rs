@@ -5010,16 +5010,49 @@ fn step_reply(outcome: crate::step_completion::StepOutcome) -> (i32, bool) {
     (exit_code, oom_killed)
 }
 
+/// `environment` if its sender owns the job. That of an operator, tokens included, would lie open
+/// to the job's user, whose processes can read each other's.
+fn environment_of_owner(
+    environment: HashMap<String, String>,
+    identity: Option<&spur_core::auth::Identity>,
+    asserted_user: &str,
+    owner: &str,
+) -> HashMap<String, String> {
+    let sender = identity.map_or(asserted_user, |identity| identity.user.as_str());
+    match sender == owner {
+        true => environment,
+        false => HashMap::new(),
+    }
+}
+
+/// What a session starts from: the user's variables as its client sent them, and those that Spur
+/// writes into jobs from the job, since the client may run in another one. A client that sends
+/// nothing gets the job's environment.
+fn session_environment(
+    client: HashMap<String, String>,
+    job: HashMap<String, String>,
+) -> HashMap<String, String> {
+    use spur_core::spur_env::is_written_by_spur;
+    if client.is_empty() {
+        return job;
+    }
+    let client = client.into_iter().filter(|(k, _)| !is_written_by_spur(k));
+    let job = job.into_iter().filter(|(k, _)| is_written_by_spur(k));
+    client.chain(job).collect()
+}
+
 /// Builds a fresh interactive step's process environment, in the same
-/// precedence the old direct-fork paths used: a `TERM` default, the job's own
-/// session, its `SPUR_JOB_ID`/`SLURM_JOB_ID`, then host or fresh-container
-/// identity vars — later layers win so a fresh container's own GPU/identity
-/// vars are never shadowed by the parent session's.
+/// precedence the old direct-fork paths used: a `TERM` default, the
+/// [`session_environment`], its `SPUR_JOB_ID`/`SLURM_JOB_ID`, then host or
+/// fresh-container identity vars — later layers win so a fresh container's own
+/// GPU/identity vars are never shadowed by the session's. A job without GPUs
+/// hides them last, whatever the client asked for.
 fn interactive_step_environment(
-    session_env: Vec<(String, String)>,
+    session_env: HashMap<String, String>,
     job_env_vars: Vec<(String, String)>,
     host_identity_env: Option<HashMap<String, String>>,
     fresh_container_env: Option<HashMap<String, String>>,
+    allocated_gpus: &[u64],
 ) -> HashMap<String, String> {
     let mut environment: HashMap<String, String> =
         [("TERM".to_string(), "xterm-256color".to_string())].into();
@@ -5031,6 +5064,7 @@ fn interactive_step_environment(
     if let Some(fresh) = fresh_container_env {
         environment.extend(fresh);
     }
+    maybe_deny_gpu_env(&mut environment, allocated_gpus);
     environment
 }
 
@@ -11686,6 +11720,7 @@ impl SlurmAgent for AgentService {
             )
         };
         self.check_step_allocation(&allocation, &nodelist).await?;
+        let client_env = environment_of_owner(init.env, identity.as_ref(), &init.user, &user);
         let mut host_device_plan: Option<spur_devices::inject::HostInjectionPlan> = None;
         let custody_dir = crate::stepd::StepdStore::new(&self.stepd_state_dir).session_dir(
             init.job_id,
@@ -11911,10 +11946,14 @@ impl SlurmAgent for AgentService {
                         array_job_id: None,
                         array_task_id: None,
                         environment: interactive_step_environment(
-                            Self::session_environ(&entry),
+                            session_environment(
+                                client_env,
+                                Self::session_environ(&entry).into_iter().collect(),
+                            ),
                             entry.env_vars(init.job_id),
                             host_identity_env,
                             fresh_container_env,
+                            job_devices.gpus(),
                         ),
                         stdout_path: String::new(),
                         stderr_path: String::new(),
@@ -18644,22 +18683,90 @@ mod tests {
         );
     }
 
+    fn env_of(vars: &[(&str, &str)]) -> HashMap<String, String> {
+        vars.iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_session_takes_the_users_variables_from_its_client_and_the_jobs_from_the_job() {
+        let job = env_of(&[
+            ("PATH", "/job/bin"),
+            ("MODULE", "of the job"),
+            ("SPUR_JOB_NAME", "train"),
+            ("SLURM_NODELIST", "n[1-2]"),
+            ("SLURMD_NODENAME", "n1"),
+        ]);
+        // As from a shell in another job.
+        let client = env_of(&[
+            ("PATH", "/client/bin"),
+            ("SPUR_IMMEDIATE", "5"),
+            ("SPUR_JOB_NAME", "other"),
+            ("SLURM_NODELIST", "n9"),
+            ("SLURMD_NODENAME", "n9"),
+            ("SPUR_ARRAY_TASK_ID", "3"),
+        ]);
+        assert_eq!(
+            session_environment(client, job.clone()),
+            env_of(&[
+                ("PATH", "/client/bin"),
+                ("SPUR_IMMEDIATE", "5"),
+                ("SPUR_JOB_NAME", "train"),
+                ("SLURM_NODELIST", "n[1-2]"),
+                ("SLURMD_NODENAME", "n1"),
+            ])
+        );
+        assert_eq!(session_environment(HashMap::new(), job.clone()), job);
+    }
+
+    /// Their variables, tokens among them, would lie open to the job's user.
+    #[test]
+    fn an_operator_brings_no_environment_into_another_users_job() {
+        let identity = user_identity("operator");
+        let sent = env_of(&[("SPUR_AUTH_TOKEN", "secret")]);
+        for (identity, asserted, brings) in [
+            (None, "alice", true),
+            (None, "operator", false),
+            (Some(&user_identity("alice")), "", true),
+            (Some(&identity), "alice", false),
+        ] {
+            let kept = environment_of_owner(sent.clone(), identity, asserted, "alice");
+            assert_eq!(!kept.is_empty(), brings, "{identity:?} {asserted:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_in_a_job_without_gpus_cannot_ask_for_them() {
+        let client = env_of(&[("ROCR_VISIBLE_DEVICES", "0,1")]);
+        let of_session = |gpus: &[u64]| {
+            interactive_step_environment(client.clone(), Vec::new(), None, None, gpus)
+        };
+        let mut denied = HashMap::new();
+        spur_core::task_launch::gpu_deny_visibility(&mut denied);
+        let name = "ROCR_VISIBLE_DEVICES";
+        assert_eq!(of_session(&[]).get(name), denied.get(name));
+        assert_eq!(of_session(&[4]).get(name), client.get(name));
+    }
+
     // A fresh container step's own GPU grant only ever exists in the env this
     // step just built for it — never in the parent job's own session — so it
     // must survive being layered onto that session env, not get shadowed by it.
     #[test]
     fn interactive_step_environment_keeps_the_fresh_container_gpu_grant() {
-        let session_env = vec![
-            ("HOME".to_string(), "/root".to_string()),
-            ("SPUR_JOB_ID".to_string(), "42".to_string()),
-        ];
+        let session_env = env_of(&[("HOME", "/root"), ("SPUR_JOB_ID", "42")]);
         let mut fresh_container_env = HashMap::new();
         fresh_container_env.insert("ROCR_VISIBLE_DEVICES".to_string(), "0,1".to_string());
         fresh_container_env.insert("SPUR_JOB_GPUS".to_string(), "0,1".to_string());
         fresh_container_env.insert("HOME".to_string(), "/home/spur".to_string());
 
-        let environment =
-            interactive_step_environment(session_env, Vec::new(), None, Some(fresh_container_env));
+        let environment = interactive_step_environment(
+            session_env,
+            Vec::new(),
+            None,
+            Some(fresh_container_env),
+            &[0, 1],
+        );
 
         assert_eq!(
             environment.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
@@ -18697,8 +18804,13 @@ mod tests {
             ("SHELL".to_string(), "/bin/bash".to_string()),
         ]));
 
-        let environment =
-            interactive_step_environment(Vec::new(), job_env_vars, host_identity_env, None);
+        let environment = interactive_step_environment(
+            HashMap::new(),
+            job_env_vars,
+            host_identity_env,
+            None,
+            &[],
+        );
 
         assert_eq!(
             environment.get("TERM").map(String::as_str),

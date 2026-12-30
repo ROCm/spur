@@ -61,6 +61,10 @@ Behavior of salloc and srun
 - ``srun`` now also runs its command as a step when only ``SLURM_JOB_ID`` is set,
   as Slurm's does. It used to submit a job of its own. In a shell that belongs to
   a job of a real Slurm cluster, unset the variable first.
+- A session of ``srun --pty`` or ``srun --jobid`` now starts with the variables of
+  your shell, as ``--export`` selects them, like any other step. It used to get
+  the job's, and next to none if ``srun --pty`` had submitted the job. This needs
+  the new ``spurd`` too.
 - ``srun --jobid`` now runs ``srun_prolog`` and ``srun_epilog`` (or ``--prolog``
   and ``--epilog``) too. A prolog that fails keeps you from attaching.
 - ``salloc`` used to cancel a job that had not started after five minutes. It now

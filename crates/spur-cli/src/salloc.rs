@@ -205,6 +205,8 @@ async fn run_shell_on_node(
         String::new(),
         owner,
         None,
+        // salloc submitted its environment with the job, whose session has it.
+        Default::default(),
         crate::srun::PtySession::Extra,
     )
     .await;

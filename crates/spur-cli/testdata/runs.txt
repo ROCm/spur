@@ -141,9 +141,13 @@ SPUR_JOB_ID=42 srun hostname | a step with hooks
     $ prolog job=42
     $ epilog job=42
     exit 0
+srun --jobid=42 --overlap bash | a command in another user's job
+    > InteractiveSession in the job's environment
+    exit 0
 SPUR_JOB_ID=7 srun --jobid=42 --overlap bash | a command with hooks, from another job
     $ prolog job=42
     $ epilog job=42
+    > InteractiveSession in the user's environment
     exit 7
 salloc --immediate | a job that starts in time
     salloc: Pending job allocation 42...
@@ -177,15 +181,18 @@ salloc --interactive-step | a shell that exits with 3
     salloc: Nodes n[1-2] are ready for job 42
     salloc: Granted job allocation 42
     salloc: Relinquishing job allocation 42
+    > InteractiveSession in the job's environment
     > CancelJob signal=0 user=alice
     exit 3
 srun --pty bash | a command that exits with 7
     srun: Pending job allocation 42...
     srun: job 42 running on n[1-2]
     srun: opening interactive session on n[1-2]
+    > InteractiveSession in the user's environment
     > CompleteJob exit_code=7 user=alice
     exit 7
 SPUR_JOB_ID=42 srun --pty bash | a step that exits with 7
+    > InteractiveSession in the user's environment
     exit 7
 sbatch --wait --wrap=true | SIGINT while it waits
     sbatch: cancelling job 42...
@@ -249,6 +256,7 @@ srun --pty bash | SIGTERM while the command runs
     srun: job 42 running on n[1-2]
     srun: opening interactive session on n[1-2]
     srun: cancelling job 42...
+    > InteractiveSession in the user's environment
     > CancelJob signal=0 user=alice
     exit 143
 nohup srun hostname | SIGHUP while the job waits

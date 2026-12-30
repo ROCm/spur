@@ -342,6 +342,13 @@ are left out. The controller-side apply is `ClusterManager::apply_node_exit`.
   custody on `<session_dir>/ptyfd.sock` (`SCM_RIGHTS`), so the terminal
   survives an agent restart: a restarted agent reclaims orphaned masters with
   `CUSTODY_RECLAIM_ANY`, and sends `CUSTODY_RELEASE` once the terminal closes.
+- A session's environment (`session_environment` in `agent_server.rs`): the user's variables
+  come from the client (`InitSession.env`), those that Spur writes into jobs from the job's
+  process, because the client may run in another job. A client that sends none (`sattach`,
+  salloc's node shell) gets the job's. What the agent controls is layered on top: job and host
+  identity, a fresh container's variables, the device plan, and the GPU denial of a job
+  without GPUs. An operator's variables are dropped in another user's job, whose processes
+  could read them.
 - `TaskProlog` `print` output to a PTY uses non-blocking writes
   (`write_fd_nonblocking`) so a launch with no reader attached yet never
   stalls; output beyond the terminal buffer is dropped with a warning.

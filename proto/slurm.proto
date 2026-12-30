@@ -2015,6 +2015,8 @@ message InitSession {
   bool pty = 4;              // Always true for now
   WindowSize winsize = 5;    // Initial terminal dimensions
   repeated string argv = 6;  // Command to run (empty = default shell)
+  // The user's variables for the session, as `--export` selects them. Those that Spur writes into
+  // jobs come from the job. Ignored unless the sender owns the job; empty = the job's environment.
   map<string, string> env = 7;
   string user = 8;           // Requesting user; verified identity must own the job; the controller/admin credential overrides
   ContainerSpec container = 9;  // Effective container the step runs in (empty image = host); resolved by the controller

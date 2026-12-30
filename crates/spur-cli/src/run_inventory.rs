@@ -125,6 +125,13 @@ fn runs() -> Vec<Run> {
     let ended = |state| job(state, 0);
     let lost = || Err(Code::Unavailable);
     let dispatched = || without_nodes(JobRunning);
+    let of_bob = || {
+        running().map(|job| JobInfo {
+            user: "bob".into(),
+            uid: job.uid + 1,
+            ..job
+        })
+    };
 
     let completes = [queued(), running(), ended(JobCompleted)];
     let requeued = || [ended(JobFailed), queued(), running()];
@@ -231,6 +238,7 @@ fn runs() -> Vec<Run> {
         run(SRUN, "a step with hooks", [running()])
             .env(IN_A_JOB)
             .hooks(),
+        run(ATTACH, "a command in another user's job", [of_bob()]),
         run(
             ATTACH,
             "a command with hooks, from another job",
@@ -282,6 +290,7 @@ fn job(state: JobState, exit_code: i32) -> Answer {
     Ok(JobInfo {
         job_id: JOB,
         user: "alice".into(),
+        uid: nix::unistd::geteuid().as_raw(),
         nodelist: "n[1-2]".into(),
         state: state.into(),
         exit_code,
@@ -373,8 +382,16 @@ async fn transcript(run: Run) -> String {
         None => format!("exit {}", output.status.code().unwrap_or_default()),
     };
     let hooks = std::fs::read_to_string(hook_log).unwrap_or_default();
+    let environments = sessions.session_envs().into_iter().map(|env| {
+        let whose = match env.contains_key("HOME") {
+            true => "the user's",
+            false => "the job's",
+        };
+        format!("> InteractiveSession in {whose} environment")
+    });
     let text = lines
         .chain(hooks.lines().map(str::to_owned))
+        .chain(environments)
         .chain(requests(&capture))
         .map(|line| format!("    {line}\n"))
         .collect::<String>();

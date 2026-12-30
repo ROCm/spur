@@ -222,6 +222,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     .await
 }
 
+/// The variables that `--export` lets into a session with a terminal.
+fn session_env(args: &SrunArgs) -> HashMap<String, String> {
+    let source = crate::export_env::submission_env("srun");
+    crate::export_env::resolve_export_env(&args.process.export, source)
+}
+
 /// `srun --jobid`: runs the command in a job that is already running, in a terminal of its own.
 async fn attach(
     args: &SrunArgs,
@@ -249,6 +255,11 @@ async fn attach(
         .into_inner();
     let known_owner = (!job.user.is_empty()).then_some(job.user.as_str());
     let user = crate::interactive::job_caller_user(&mut ctrl, job_id, known_owner).await?;
+    // The agent would not use an operator's variables, tokens among them, in another user's job.
+    let env = match job.uid == nix::unistd::geteuid().as_raw() {
+        true => session_env(args),
+        false => HashMap::new(),
+    };
     run_srun_prolog(hooks, job_id, work_dir).await?;
     let result = run_interactive_pty(
         &mut ctrl,
@@ -257,6 +268,7 @@ async fn attach(
         node,
         &user,
         container_spec_from_srun_args(args),
+        env,
         PtySession::Extra,
     )
     .await;
@@ -1247,6 +1259,7 @@ async fn run_standalone_srun(
             String::new(),
             &owner,
             container_spec_from_srun_args(args),
+            session_env(args),
             PtySession::JobShell,
         )
         .await;
@@ -1697,6 +1710,8 @@ pub(crate) enum PtySession {
     Extra,
 }
 
+/// `env` holds the user's variables; without any, the session starts from the job's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_interactive_pty(
     ctrl: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
@@ -1704,6 +1719,7 @@ pub(crate) async fn run_interactive_pty(
     node: String,
     user: &str,
     container: Option<ContainerSpec>,
+    env: HashMap<String, String>,
     session: PtySession,
 ) -> Result<i32> {
     let winsize = crate::interactive::get_terminal_size();
@@ -1812,6 +1828,7 @@ pub(crate) async fn run_interactive_pty(
                     true,
                     user,
                     effective_container.clone(),
+                    env.clone(),
                     step_cred,
                 ),
             )
@@ -1955,17 +1972,14 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, sources: &Sources) -> Vec<Stri
         );
     }
 
-    // The agent spawns the PTY from the job's own environment and work dir, so
-    // everything srun would otherwise pass through SPUR_* env is dropped.
-    let env_scoped = args.cpu_bind.is_some()
-        || args.gpu_bind.is_some()
-        || args.label
-        || sources.is_cli("mpi")
-        || sources.is_cli("export");
+    // The agent takes what Spur writes into a job from the job itself, so what srun would
+    // otherwise pass on in SPUR_* variables is dropped.
+    let env_scoped =
+        args.cpu_bind.is_some() || args.gpu_bind.is_some() || args.label || sources.is_cli("mpi");
     if env_scoped {
         warnings.push(
-            "srun: warning: a --pty step runs in the job's environment; \
-             --cpu-bind/--gpu-bind/--label/--mpi/--export are ignored"
+            "srun: warning: a --pty step is a single task on one node; \
+             --cpu-bind/--gpu-bind/--label/--mpi are ignored"
                 .into(),
         );
     }
@@ -2041,6 +2055,7 @@ async fn run_as_step(
             node,
             &user,
             container_spec_from_srun_args(args),
+            session_env(args),
             PtySession::Extra,
         )
         .await;
@@ -3212,6 +3227,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_session_brings_what_export_selects() {
+        let env = |argv: &[&str]| session_env(&SrunArgs::try_parse_from(argv).expect("parse"));
+        let chosen = env(&["srun", "--pty", "--export=NONE,FOO=1", "bash"]);
+        assert_eq!(chosen.get("FOO").map(String::as_str), Some("1"));
+        assert!(!chosen.contains_key("PATH"));
+        assert!(env(&["srun", "--pty", "bash"]).contains_key("PATH"));
+    }
+
     /// Standalone srun creates the job, so --export scopes that job's environment
     /// even for --pty, whose shell inherits it.
     #[test]
@@ -4202,6 +4226,7 @@ mod tests {
             String::new(),
             "tester",
             None,
+            HashMap::new(),
             PtySession::Extra,
         )
         .await
@@ -4232,6 +4257,7 @@ mod tests {
             String::new(),
             "tester",
             None,
+            HashMap::new(),
             PtySession::Extra,
         )
         .await
@@ -4260,6 +4286,7 @@ mod tests {
                 String::new(),
                 "tester",
                 None,
+                HashMap::new(),
                 session,
             )
             .await
@@ -4304,6 +4331,7 @@ mod tests {
             String::new(),
             "tester",
             None,
+            HashMap::new(),
             PtySession::Extra,
         )
         .await
@@ -4348,6 +4376,7 @@ mod tests {
             String::new(),
             "tester",
             None,
+            HashMap::new(),
             PtySession::Extra,
         )
         .await
@@ -4389,6 +4418,7 @@ mod tests {
             String::new(),
             "tester",
             None,
+            HashMap::new(),
             PtySession::Extra,
         )
         .await
@@ -4426,6 +4456,7 @@ mod tests {
             String::new(),
             "tester",
             None,
+            HashMap::new(),
             PtySession::Extra,
         )
         .await

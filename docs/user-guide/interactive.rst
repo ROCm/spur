@@ -80,9 +80,7 @@ Common options:
        (``SPUR_AUTH_TOKEN``, ``SPUR_REGISTRY_PASSWORD``) unless named. Default
        ``ALL``; env default ``SPUR_EXPORT_ENV``, then ``SRUN_EXPORT_ENV``, then
        ``SLURM_EXPORT_ENV`` (set by ``sbatch --export``). Under ``NONE`` a step
-       has no ``PATH``, so give the command's absolute path. Ignored for a
-       ``--pty`` step inside an existing allocation, which runs in the job's
-       environment.
+       has no ``PATH``, so give the command's absolute path.
    * - ``--partition``
      - ``-p``
      - Partition to run in.
@@ -97,9 +95,11 @@ Common options:
      -
      - Allocate a pseudo-terminal (use with an interactive shell). Inside an
        existing allocation this runs as an interactive step: a single task on
-       one node, started in the *job's* environment and working directory
-       rather than your shell's. ``srun`` warns about the flags that implies it
-       must drop — ``--output``/``--error``/``--input``, the task-sizing flags,
+       one node, started in the *job's* working directory. Your variables come
+       from your shell, as ``--export`` selects, and those that Spur sets for a
+       job from the job. If an operator opens a session in another user's job,
+       all of them come from the job. ``srun`` warns about the flags it must
+       drop — ``--output``/``--error``/``--input``, the task-sizing flags,
        and ``--cpu-bind``/``--gpu-bind``/``--label``/``--mpi``. ``--chdir`` moves
        the srun prolog/epilog but not the terminal. ``--container-image`` *is*
        honored — the interactive shell runs inside the container (see
@@ -163,9 +163,9 @@ unless you launch them with ``srun``. To get a shell on the node instead, see
 :ref:`salloc-interactive-step`.
 
 The allocation records the directory and environment ``salloc`` was run from:
-``SPUR_SUBMIT_DIR`` / ``SLURM_SUBMIT_DIR`` is that directory, and steps started
-in the job's environment (such as ``srun --pty``) see your variables, as with
-Slurm's default ``--export=ALL``. ``$SPUR_AUTH_TOKEN`` and
+``SPUR_SUBMIT_DIR`` / ``SLURM_SUBMIT_DIR`` is that directory, and a shell on the
+node (:ref:`salloc-interactive-step`) sees your variables, as with Slurm's
+default ``--export=ALL``. ``$SPUR_AUTH_TOKEN`` and
 ``$SPUR_REGISTRY_PASSWORD`` are left out of the recorded environment.
 
 When JWT authentication is enabled, ``salloc`` also passes ``$SPUR_AUTH_TOKEN``
