@@ -537,9 +537,9 @@ fn find_card_for_render_minor(sysfs: &Path, render_minor: u32) -> Option<u32> {
 fn detect_amd_gpu_type_from_id(device_id: u32) -> String {
     let dev_id = format!("0x{:04x}", device_id);
     match dev_id.as_str() {
-        "0x74a1" | "0x74a9" | "0x74bd" => "mi300x".into(),
+        "0x74a1" | "0x74a9" | "0x74b5" | "0x74bd" => "mi300x".into(),
         "0x74a0" => "mi300a".into(),
-        "0x74a5" => "mi325x".into(),
+        "0x74a5" | "0x74b9" => "mi325x".into(),
         "0x74a2" | "0x74a8" => "mi308x".into(),
         "0x75a0" => "mi350x".into(),
         "0x75a3" => "mi355x".into(),
@@ -720,6 +720,9 @@ mod tests {
     fn test_detect_amd_gpu_type_from_id() {
         assert_eq!(detect_amd_gpu_type_from_id(0x74a2), "mi308x");
         assert_eq!(detect_amd_gpu_type_from_id(0x74a1), "mi300x");
+        assert_eq!(detect_amd_gpu_type_from_id(0x74b5), "mi300x");
+        assert_eq!(detect_amd_gpu_type_from_id(0x74a5), "mi325x");
+        assert_eq!(detect_amd_gpu_type_from_id(0x74b9), "mi325x");
         assert_eq!(detect_amd_gpu_type_from_id(0xffff), "amdgpu-0xffff");
     }
 
@@ -804,6 +807,59 @@ mod tests {
             specs[0].container_edits.is_none(),
             "the fixture has no /dev/kfd, ROCm libraries or group file"
         );
+    }
+
+    #[test]
+    fn kfd_nodes_set_the_gpu_count_and_the_device_id_sets_only_the_type() {
+        let write_kfd_gpu = |kfd: &Path, node_id: u32, device_id: u32, location_id: u64| {
+            write_kv(
+                &kfd.join(format!("{node_id}/properties")),
+                &[
+                    "cpu_cores_count 0",
+                    "simd_count 304",
+                    "vendor_id 4098",
+                    &format!("device_id {device_id}"),
+                    &format!("drm_render_minor {}", 126 + node_id),
+                    &format!("location_id {location_id}"),
+                ],
+            );
+        };
+
+        // SR-IOV host: the PF and its VFs are PCI devices, but no amdgpu
+        // binding gives them a KFD node, so only the CPU node is in KFD.
+        let host = tempfile::tempdir().unwrap();
+        let sys = host.path().join("sys");
+        for bdf in ["0000:05:00.0", "0000:05:02.0", "0000:05:02.1"] {
+            fs::create_dir_all(sys.join("bus/pci/devices").join(bdf)).unwrap();
+        }
+        write_kv(
+            &sys.join("class/kfd/kfd/topology/nodes/0/properties"),
+            &["cpu_cores_count 96", "simd_count 0", "vendor_id 0"],
+        );
+        assert!(discover_gpu_cdi_from_root(host.path()).is_empty());
+
+        for (device_id, gpu_type) in [
+            (0x74a5, "mi325x"),
+            (0x74b9, "mi325x"),
+            (0xffff, "amdgpu-0xffff"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let kfd = root.path().join("sys/class/kfd/kfd/topology/nodes");
+            write_kfd_gpu(&kfd, 2, device_id, 0x0500);
+            write_kfd_gpu(&kfd, 3, device_id, 0x2900);
+
+            let specs = discover_gpu_cdi_from_root(root.path());
+            let types: Vec<_> = specs[0]
+                .devices
+                .iter()
+                .map(|d| DeviceMetadata::from_annotations(&d.annotations).gpu_type)
+                .collect();
+            assert_eq!(
+                types,
+                vec![Some(gpu_type.to_string()); 2],
+                "device id {device_id:#06x}"
+            );
+        }
     }
 
     #[test]
