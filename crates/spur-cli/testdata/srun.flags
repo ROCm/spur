@@ -1,0 +1,56 @@
+account: -A --account values=1 repeat=last-wins | Account
+chdir: -D --chdir values=1 repeat=last-wins | Working directory
+command: values=1.. trailing | Command and arguments
+constraint: -C --constraint values=1 repeat=last-wins | Required node features and GPU predicates: gpu.<field><op><value>, same(gpu.<field>). GPU predicates apply to new allocations only; steps inherit the allocation binding
+container_auth_socket: --container-auth-socket repeat=last-wins | Mount the node's credential mint socket into the container, so a nested srun there can authenticate (anything in the container can then act on the cluster as you)
+container_entrypoint: --container-entrypoint values=1 repeat=last-wins | Shell command run inside the container before the job script
+container_env: --container-env values=1 repeat=adds | Set environment variable inside container (KEY=VAL)
+container_image: --container-image values=1 repeat=last-wins | Container image (OCI ref or squashfs path)
+container_mount_home: --container-mount-home repeat=last-wins | Mount user home directory in container
+container_mounts: --container-mounts values=1 repeat=adds | Container mounts, repeatable or comma-separated ("/src:/dst:ro", "tmpfs:/dst:size=1G")
+container_name: --container-name values=1 repeat=last-wins | Named container (persists across steps in an allocation)
+container_readonly: --container-readonly repeat=last-wins | Read-only container rootfs (not yet implemented; rejected at submission)
+container_remap_root: --container-remap-root repeat=last-wins | Remap user to root inside container
+container_workdir: --container-workdir values=1 repeat=last-wins | Working directory inside the container
+controller: --controller values=1 default=["http://localhost:6817"] env="SPUR_CONTROLLER_ADDR" repeat=last-wins | Controller address
+cpu_bind: --cpu-bind values=1 repeat=last-wins | CPU binding (none, rank, map_cpu, mask_cpu; topology modes cores/threads/sockets/ldoms are not applied in step mode)
+cpus_per_gpu: --cpus-per-gpu values=1 repeat=last-wins | CPUs per allocated GPU
+cpus_per_task: -c --cpus-per-task values=1 repeat=last-wins | CPUs per task
+distribution: -m --distribution values=1 repeat=last-wins hidden | Task distribution method (accepted for PRRTE compatibility; not enforced)
+epilog: --epilog values=1 repeat=last-wins | Epilog script to run locally after step completion
+error: -e --error values=1 repeat=last-wins | Stderr file path (supports %j for job ID)
+exclude: -x --exclude values=1 repeat=last-wins | Exclude nodes
+exclusive: --exclusive repeat=last-wins | Exclusive node access
+export: --export values=1 default=["ALL"] repeat=last-wins | Export environment variables
+external_launcher: --external-launcher repeat=last-wins hidden | Accepted for PRRTE orted daemon placement (hidden no-op)
+gpu_bind: --gpu-bind values=1 repeat=last-wins | GPU binding (closest, map_gpu, mask_gpu, none)
+gpus: -G --gpus values=1 repeat=last-wins | GPUs total across the job (e.g., "4" or "mi300x:4")
+gpus_per_node: --gpus-per-node values=1 repeat=last-wins | GPUs per node
+gpus_per_task: --gpus-per-task values=1 repeat=last-wins | GPUs per task
+gres: --gres values=1 split=, repeat=last-wins | Generic resources (e.g., "gpu:4", "gpu:mi300x:8")
+input: -i --input values=1 repeat=last-wins | Stdin file path
+job_name: -J --job-name values=1 repeat=last-wins | Job name
+jobid: --jobid values=1 repeat=last-wins | Attach to a running job (for --overlap exec-into-job)
+kill_on_bad_exit: --kill-on-bad-exit values=0..=1 repeat=last-wins hidden | Accepted for Slurm/PRRTE compatibility (optional value form: --kill-on-bad-exit[=0|1]). Spur's agent supervisor unconditionally terminates all step processes when any task exits abnormally; the per-task granularity this flag controls in Slurm is not implemented
+label: -l --label repeat=last-wins | Job step label output
+licenses: -L --licenses values=1 repeat=adds | Licenses (e.g., "fluent:5", "matlab:1")
+mem: --mem values=1 repeat=last-wins | Memory per node (e.g., "4G", "4096M", "4096")
+mem_per_cpu: --mem-per-cpu values=1 repeat=last-wins | Memory per CPU
+mem_per_gpu: --mem-per-gpu values=1 repeat=last-wins | Memory per allocated GPU (e.g., "8G")
+mpi: --mpi values=1 repeat=last-wins | MPI type (none, pmix). Inside an allocation, omit to inherit the job setting
+no_kill: --no-kill repeat=last-wins hidden | Accepted for PRRTE daemon placement. In Slurm, --no-kill keeps tasks alive after one exits abnormally; Spur's step lifecycle is managed by the agent supervisor, which always terminates step processes together
+nodefile: -F --nodefile values=1 repeat=last-wins replaced-by=nodelist | Read the node list from a file
+nodelist: -w --nodelist values=1 repeat=last-wins replaced-by=nodefile | Node list
+nodes: -N --nodes values=1 default=["1"] repeat=last-wins | Number of nodes
+ntasks: -n --ntasks values=1 repeat=last-wins | Number of tasks (default: one per node)
+ntasks_per_node: --ntasks-per-node values=1 repeat=last-wins | Tasks per node
+output: -o --output values=1 repeat=last-wins | Stdout file path (supports %j for job ID)
+overlap: --overlap repeat=last-wins | Share resources with the running job
+partition: -p --partition values=1 repeat=last-wins | Partition
+prolog: --prolog values=1 repeat=last-wins | Prolog script to run locally before step dispatch
+pty: --pty repeat=last-wins | Allocate a pseudo-terminal for the job
+qos: -q --qos values=1 repeat=last-wins | QoS
+reservation: --reservation values=1 repeat=last-wins | Target a named reservation
+switches: --switches values=1 repeat=last-wins | Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+time: -t --time values=1 repeat=last-wins | Time limit (e.g., "4:00:00", "1-00:00:00")
+time_min: --time-min values=1 repeat=last-wins | Shortest time limit the job could do with (recorded, but --time is never lowered to it)

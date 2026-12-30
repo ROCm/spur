@@ -13,6 +13,57 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Time limits of sbatch
+---------------------
+
+``sbatch`` now rounds ``--time`` up to a whole minute, as Slurm, ``srun`` and
+``salloc`` do. ``--time=0:30`` used to give a job 30 seconds and now gives it a
+minute, so a job that counts on a shorter limit to end it runs longer.
+
+``--time-min`` used to be ignored and is now checked. A script that asks for a
+minimum longer than its ``--time``, or for one that cannot be read, is refused.
+
+Input environment variables of sbatch, salloc and srun
+------------------------------------------------------
+
+The commands now read more of the variables that Slurm documents. One that a
+login script or a CI job already exports used to do nothing. It now applies to
+every submission that does not set the option on the command line, also from
+inside a job, and beats the same option on a ``#SBATCH`` line:
+
+- ``sbatch``: ``SBATCH_ARRAY_INX``, ``SBATCH_CONTAINER``, ``SBATCH_EXCLUSIVE``,
+  ``SBATCH_GPUS``, ``SBATCH_GPUS_PER_NODE``, ``SBATCH_GPUS_PER_TASK``,
+  ``SBATCH_MEM_PER_NODE``, ``SBATCH_NO_REQUEUE``, ``SBATCH_OPEN_MODE``,
+  ``SBATCH_REQUEUE``, ``SBATCH_SPREAD_JOB`` and ``SBATCH_WAIT``. Also
+  ``SPUR_CONTAINER``, ``SPUR_EXCLUSIVE``, ``SPUR_GPUS``, ``SPUR_GPUS_PER_NODE``
+  and ``SPUR_GPUS_PER_TASK``, which ``srun`` or ``salloc`` already read.
+- ``salloc``: ``SALLOC_MEM_PER_CPU`` and ``SPUR_MEM_PER_CPU``, for its new
+  ``--mem-per-cpu``.
+- ``srun``: ``SLURM_EXCLUSIVE``, ``SLURM_NTASKS_PER_NODE`` and ``SLURM_OVERLAP``,
+  and the same names with ``SPUR_``.
+
+:ref:`submit-input-variables` lists every variable and the option it sets. Unset
+the ones that should not apply, and look out for these:
+
+- ``SPUR_CONTAINER``: the batch script itself now runs in that image, not only
+  its ``srun`` steps, and the image may have no ``srun``. Export
+  ``SRUN_CONTAINER`` instead to keep it to the steps.
+- ``SBATCH_CONTAINER``: Spur expects an image, not an OCI bundle as Slurm does.
+- Two variables that ask for GPUs, such as ``SBATCH_GPUS`` and
+  ``SBATCH_GPUS_PER_NODE``, or two that ask for memory: a job that does not ask
+  itself is refused, because Spur takes one request.
+- ``SBATCH_ARRAY_INX``, ``SBATCH_REQUEUE`` and the container variables:
+  ``sbatch --k8s`` is refused with them, as with their options.
+
+Container images of srun
+------------------------
+
+``srun --container-image`` now finds an imported image in the
+``$SPUR_IMAGE_DIR`` of the shell where you run it, as ``sbatch`` does. Unless the
+nodes had the same setting, such an image used to work for ``sbatch`` only. If a
+node has a file of its own for the same name, the step now gets yours, provided
+the node can read it.
+
 SpurJob CPU and GPU requests
 ----------------------------
 

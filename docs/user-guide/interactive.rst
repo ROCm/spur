@@ -80,7 +80,11 @@ Common options:
      - Partition to run in.
    * - ``--time``
      - ``-t``
-     - Wall-clock limit.
+     - Wall-clock limit, rounded up to a whole minute.
+   * - ``--time-min``
+     -
+     - Shortest limit the job could do with. Recorded only, as for ``sbatch``
+       (:doc:`submitting-jobs`).
    * - ``--pty``
      -
      - Allocate a pseudo-terminal (use with an interactive shell). Inside an
@@ -109,6 +113,9 @@ Common options:
      -
      - Share resources with the targeted job's existing steps.
 
+Environment variables can set many of these options too, for ``salloc`` as well:
+see :ref:`submit-input-variables`.
+
 Examples:
 
 .. code-block:: bash
@@ -120,7 +127,8 @@ Examples:
 
 .. note::
 
-   ``--jobid`` requires ``--overlap``; ``--jobid`` alone is an error.
+   ``--jobid`` requires ``--overlap`` or ``SLURM_OVERLAP=1``; ``--jobid`` alone is
+   an error.
    ``--input``/``-i`` is ignored in step mode.
 
 Interactive Allocation — ``salloc``
@@ -330,11 +338,13 @@ A step that names NICs also needs a controller that supports them:
 
 The ``-N``/``-n`` defaults of 1 apply when ``srun`` submits a **new** job, not
 when it runs as a step inside ``salloc``/``sbatch``. Common options: ``--nodes``/
-``-N``, ``--ntasks``/``-n``, ``--cpus-per-task``/``-c``, ``--cpus-per-gpu``,
-``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``, ``--time``/``-t``, ``--gres``,
-``--gpus``/``-G``, typed GPU requests (``--gpus-per-node``, ``--gpus-per-task``),
-``--partition``/``-p``, ``--constraint``/``-C``, ``--nodelist``/``-w``,
-``--exclude``/``-x``, ``--reservation``, and ``--exclusive``.
+``-N``, ``--ntasks``/``-n``, ``--ntasks-per-node``, ``--cpus-per-task``/``-c``,
+``--cpus-per-gpu``, ``--mem``, ``--mem-per-cpu``, ``--mem-per-gpu``,
+``--time``/``-t``, ``--time-min``, ``--gres``, ``--gpus``/``-G``, typed GPU
+requests (``--gpus-per-node``, ``--gpus-per-task``), ``--partition``/``-p``,
+``--constraint``/``-C``, ``--nodelist``/``-w``, ``--exclude``/``-x``,
+``--reservation``, and ``--exclusive``. Without ``--time`` an allocation gets one
+hour, or its ``--time-min`` if that is longer.
 
 Examples:
 

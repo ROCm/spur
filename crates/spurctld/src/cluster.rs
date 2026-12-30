@@ -1855,6 +1855,13 @@ impl ClusterManager {
                 spec.num_nodes, spec.num_tasks
             ));
         }
+        if spec.time_min.is_some() {
+            warnings.push(
+                "--time-min is recorded, but Spur does not lower a job's time limit to start it \
+                 sooner"
+                    .into(),
+            );
+        }
 
         // Validate GPU demand against the normalized node count so a request
         // like `-N4 -n1 --gpus=2` (valid once reduced to one node) is accepted.
@@ -21590,6 +21597,24 @@ state = "UP"
         let outcome = cm.submit_job(spec).unwrap();
         wait_for("job applied", || cm.get_job(outcome.job_id).is_some());
         assert_eq!(cm.get_job(outcome.job_id).unwrap().spec.num_nodes, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_warns_that_time_min_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        let mut spec = basic_spec("minimum");
+        spec.time_min = Some(chrono::Duration::minutes(10));
+
+        let outcome = cm.submit_job(spec).unwrap();
+
+        wait_for("job applied", || cm.get_job(outcome.job_id).is_some());
+        let stored = cm.get_job(outcome.job_id).unwrap().spec.time_min;
+        assert_eq!(stored, Some(chrono::Duration::minutes(10)));
+        let [warning] = &outcome.warnings[..] else {
+            panic!("expected one warning, got {:?}", outcome.warnings);
+        };
+        assert!(warning.contains("--time-min"), "{warning}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -92,14 +92,6 @@ fn image_dirs_for_job(job_user: Option<&str>, job_uid: Option<u32>) -> Vec<PathB
     )
 }
 
-/// Primary image directory (first candidate) — used for error messages.
-fn image_dir() -> PathBuf {
-    image_dirs_for_job(None, None)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DIR))
-}
-
 /// Return the container rootfs directory, with user-local fallback.
 ///
 /// Priority:
@@ -317,38 +309,12 @@ pub fn resolve_image(
     job_uid: Option<u32>,
 ) -> anyhow::Result<PathBuf> {
     let path = Path::new(image);
-
-    // Absolute path: use directly if it exists
-    if path.is_absolute() {
-        if path.exists() {
-            return Ok(path.to_path_buf());
-        }
-        // Path was resolved on the login node (sbatch) but doesn't exist
-        // locally — try the basename in our local image directory. This
-        // handles the case where login node and compute node use separate
-        // (non-shared) image directories.
-        if let Some(filename) = path.file_name() {
-            let local = image_dir().join(filename);
-            if local.exists() {
-                return Ok(local);
-            }
-        }
+    if path.is_absolute() && path.exists() {
+        return Ok(path.to_path_buf());
     }
-
     let dirs = image_dirs_for_job(job_user, job_uid);
-    let sanitized = spur_net::oci::image_file_stem(image);
-
-    for dir in &dirs {
-        // Try with .sqsh extension
-        let image_path = dir.join(format!("{}.sqsh", sanitized));
-        if image_path.exists() {
-            return Ok(image_path);
-        }
-        // Try without extension
-        let image_path = dir.join(&sanitized);
-        if image_path.exists() {
-            return Ok(image_path);
-        }
+    if let Some(file) = find_image(image, &dirs) {
+        return Ok(file);
     }
 
     let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
@@ -360,11 +326,26 @@ pub fn resolve_image(
     )
 }
 
-/// Whether two image references name the same image: the same reference, or
-/// references that resolve to the same squashfs file for this user. An
-/// unresolvable reference matches only an identical one.
-pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
-    if a == b {
+/// The file that `image` names in the first of `dirs` that has it. A path comes from the host the
+/// job was submitted on, which may keep its images elsewhere, so only its file name counts here.
+fn find_image(image: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let path = Path::new(image);
+    let names = if path.is_absolute() {
+        vec![PathBuf::from(path.file_name()?)]
+    } else {
+        let stem = spur_net::oci::image_file_stem(image);
+        vec![format!("{stem}.sqsh").into(), stem.into()]
+    };
+    let mut files = dirs
+        .iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)));
+    files.find(|file| file.exists())
+}
+
+/// Whether `step_image` means the image that the job runs. A name does if the job's file is stored
+/// under it, whichever copy this node has. A path means that very file, so the files are compared.
+pub fn same_image(job_image: &str, step_image: &str, uid: u32) -> bool {
+    if job_image == step_image || is_stored_as(step_image, job_image) {
         return true;
     }
     let canonical = |image: &str| {
@@ -372,7 +353,17 @@ pub fn same_image(a: &str, b: &str, uid: u32) -> bool {
             .ok()
             .and_then(|path| path.canonicalize().ok())
     };
-    matches!((canonical(a), canonical(b)), (Some(x), Some(y)) if x == y)
+    matches!((canonical(job_image), canonical(step_image)), (Some(job), Some(step)) if job == step)
+}
+
+/// Whether an import stores the image `name` in a file called like `path`, whatever the directory.
+fn is_stored_as(name: &str, path: &str) -> bool {
+    let is_path = |image: &str| Path::new(image).is_absolute();
+    if is_path(name) || !is_path(path) {
+        return false;
+    }
+    let file = format!("{}.sqsh", spur_net::oci::image_file_stem(name));
+    Path::new(path).file_name() == Some(file.as_ref())
 }
 
 /// How the rootfs was set up — determines cleanup strategy.
@@ -1685,6 +1676,49 @@ mod tests {
         assert!(!same_image("docker://alpine", "docker://ubuntu", 1000));
     }
 
+    /// sbatch sends the path, and an srun in its script, which may not see that directory, the name.
+    #[test]
+    fn an_image_is_the_same_by_its_name_and_by_its_file() {
+        let file = format!("{}.sqsh", spur_net::oci::image_file_stem("busybox"));
+        let path = format!("/nonexistent/shared/{file}");
+        for name in ["busybox", "docker://busybox:latest"] {
+            assert!(same_image(&path, name, 1000), "{name}");
+        }
+        assert!(!same_image(&path, "busybox:1.36", 1000));
+        assert!(!same_image(
+            "/nonexistent/v1/app.sqsh",
+            "/nonexistent/v2/app.sqsh",
+            1000
+        ));
+    }
+
+    /// The node keeps a file of its own for the name, and there is another one elsewhere.
+    #[test]
+    fn a_step_that_gives_a_path_wants_that_very_file() {
+        let file = format!("{}.sqsh", spur_net::oci::image_file_stem("busybox"));
+        let [store, elsewhere] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [stored, other] = [&store, &elsewhere].map(|dir| {
+            let path = dir.path().join(&file);
+            std::fs::write(&path, b"fake squashfs").unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+
+        let _guard = env_lock();
+        let prev = std::env::var_os("SPUR_IMAGE_DIR");
+        std::env::set_var("SPUR_IMAGE_DIR", store.path());
+        let by_stored_file = same_image("busybox", &stored, 1000);
+        let by_other_file = same_image("busybox", &other, 1000);
+        let by_name = same_image(&other, "busybox", 1000);
+        match prev {
+            Some(v) => std::env::set_var("SPUR_IMAGE_DIR", v),
+            None => std::env::remove_var("SPUR_IMAGE_DIR"),
+        }
+
+        assert!(by_stored_file, "the job runs that file");
+        assert!(!by_other_file, "the job runs the node's file");
+        assert!(by_name, "sbatch was given that name");
+    }
+
     #[test]
     fn two_paths_to_one_squashfs_file_are_the_same_image() {
         let dir = tempfile::tempdir().unwrap();
@@ -2198,7 +2232,7 @@ mod tests {
         let _guard = env_lock();
         let prev = std::env::var_os("SPUR_IMAGE_DIR");
         std::env::remove_var("SPUR_IMAGE_DIR");
-        let dir = image_dir();
+        let dir = image_dirs_for_job(None, None).remove(0);
         if let Some(v) = prev {
             std::env::set_var("SPUR_IMAGE_DIR", v);
         }
@@ -2217,7 +2251,7 @@ mod tests {
         let _guard = env_lock();
         let prev = std::env::var_os("SPUR_IMAGE_DIR");
         std::env::set_var("SPUR_IMAGE_DIR", "/custom/image/store");
-        let dir = image_dir();
+        let dir = image_dirs_for_job(None, None).remove(0);
         match prev {
             Some(v) => std::env::set_var("SPUR_IMAGE_DIR", v),
             None => std::env::remove_var("SPUR_IMAGE_DIR"),
@@ -2399,6 +2433,20 @@ mod tests {
 
         let resolved = result.expect("resolve_image must find myimage.sqsh");
         assert_eq!(resolved, image_path);
+    }
+
+    #[test]
+    fn a_path_from_the_submit_host_is_looked_up_in_every_image_dir() {
+        let [system, user] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let file = format!("{}.sqsh", spur_net::oci::image_file_stem("busybox"));
+        let image = user.path().join(&file);
+        std::fs::write(&image, b"fake squashfs").unwrap();
+        let dirs = [system.path().to_path_buf(), user.path().to_path_buf()];
+
+        assert_eq!(find_image("busybox", &dirs), Some(image.clone()));
+        let on_submit_host = format!("/shared/images/{file}");
+        assert_eq!(find_image(&on_submit_host, &dirs), Some(image));
+        assert_eq!(find_image("/shared/images/other.sqsh", &dirs), None);
     }
 
     #[test]

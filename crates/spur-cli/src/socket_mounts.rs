@@ -58,7 +58,6 @@ mod tests {
                 "--container-mounts=/run/spur:/run/spur",
                 "--wrap=true",
             ]),
-            None,
             "sbatch",
         );
         unsafe {

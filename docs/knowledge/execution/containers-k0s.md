@@ -16,6 +16,12 @@ a controller-driven k0s layer whose k0s process is owned by systemd, not by
   disk copy) only for a root agent and an unnamed container. A non-root agent,
   a named container, or an overlay failure falls back to `unsquashfs`
   extraction.
+- `sbatch` sends an imported image by its path on the submitting host, and `srun` only
+  one from `$SPUR_IMAGE_DIR` (`image::resolve_srun_image` says why). A node without that
+  path looks for the file name in its own directories (`find_image`), and `same_image`
+  accepts a step's name if the job's path ends in that image's file name, so all of them
+  have to name the file with `image_file_stem`. Not the other way round: a step's path is
+  compared by the file it resolves to, since the node can have another one of that name.
 - Named containers reuse an existing rootfs directory across jobs. Unnamed
   ones are torn down after the job (`cleanup_rootfs`).
 - `mksquashfs` (import) and `unsquashfs` (extraction) both come from

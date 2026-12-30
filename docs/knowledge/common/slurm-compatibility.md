@@ -31,11 +31,15 @@ not here.
   (`parse_named_format_strict`), but a Slurm field Spur lacks
   (`SLURM_ONLY_FORMAT_FIELDS`) prints `N/A`, so Slurm scripts keep their column
   positions. `sacctmgr` still uses the lenient parser, which drops unknown names.
-- `--gres` is last-wins, not cumulative (`overrides_with`), matching Slurm:
-  commas within one value expand, a second `--gres` replaces the first.
+- The last of a repeated option wins in sbatch, salloc and srun, as in Slurm
+  (`args_override_self`). `--licenses`, `--container-mounts` and `--container-env` add
+  up instead. `--gres` is not cumulative: commas within one value expand, and a second
+  `--gres` replaces the first (`overrides_with`).
 - Only one GPU request form may be set: `--gpus`, `--gpus-per-node`,
-  `--gpus-per-task`, or a `gpu:` entry in `--gres` (`validate_gpu_flags`,
-  checked client-side).
+  `--gpus-per-task`, or a `gpu:` entry in `--gres` (`gpu_request::check_single_form`, which
+  a client runs before it submits and the controller again). A form that was typed or is in
+  the script first drops the environment's (`ResourceOpts::settle_gpus`), as for the
+  memory and CPU forms. Slurm accepts several at once.
 - Exit codes match Slurm: completed propagates the job's code, failed is
   `max(code, 1)`, cancelled/timeout/node-fail/deadline are 1
   (`terminal_exit_code` in `sbatch`).
@@ -44,14 +48,17 @@ not here.
 
 - Precedence. `sbatch`: CLI > env (`SPUR_*` then `SBATCH_*`) > `#SBATCH`
   directives > defaults. `srun`: CLI > env (`SPUR_*` then `SLURM_*`) >
-  defaults. In `sbatch`, env is layered after the directive merge
-  (`resolve_sbatch_env` after `merge_resolved`), which is what puts it above
-  directives. Crate-specific exclusions are in `crates/spur-cli/AGENTS.md`.
+  defaults. `opt_source::Source` holds that order. The variables each command reads are
+  in `spur-cli/src/input_env.rs`; what they must not read is in `crates/spur-cli/AGENTS.md`.
 - Job environment twins: `SpurEnv::set_with_slurm_twin` adds a `SLURM_*` copy,
   but variables set with plain `SpurEnv::set` have none (e.g.
   `SPUR_TASK_OFFSET`, `SPUR_JOB_GPUS`, `SPUR_NODE_RANK`, `SPUR_PEER_NODES`,
   `SPUR_TARGET_NODE`, `SPUR_BURST_BUFFER`). Not every `SPUR_*` variable has a
   `SLURM_*` twin.
+- `WRITTEN_BY_SPUR` (`spur_env.rs`) lists the variables Spur writes into jobs and hooks;
+  `crates/spur-cli/AGENTS.md` says why. `SpurEnv` asserts it in debug builds. Code that
+  writes without `SpurEnv` has to add its names by hand: `srun_dispatch_environment`,
+  `apply_k8s_job_env`, `apply_nic_env`, and the hooks and containers of `spurd`.
 - Credential variables are stripped from the job environment
   (`SpurEnv::into_map`).
 

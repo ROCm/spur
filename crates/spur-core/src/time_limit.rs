@@ -31,8 +31,8 @@ pub fn check_time_limit(limit: Duration) -> Result<(), TimeLimitError> {
     Ok(())
 }
 
-/// Reads the limit that a user asks for in `field`: `None` for no limit, which Slurm also writes
-/// as -1. One that is too long is refused before it is sent, because a controller older than
+/// Reads the limit that a user asks for in `field`, rounded up to a minute as in Slurm; `None` is
+/// no limit. One that is too long is refused before it is sent: a controller older than
 /// [`check_time_limit`] would accept it, and could then schedule nothing.
 pub fn parse_requested(field: &str, text: &str) -> Result<Option<Duration>, ConfigError> {
     if text.trim() == "-1" {
@@ -41,7 +41,8 @@ pub fn parse_requested(field: &str, text: &str) -> Result<Option<Duration>, Conf
     let Some(seconds) = parse_time_limit(field, text, parse_time_seconds)? else {
         return Ok(None);
     };
-    let limit = i64::try_from(seconds).ok().and_then(Duration::try_seconds);
+    let minutes = i64::try_from(seconds.div_ceil(60));
+    let limit = minutes.ok().and_then(Duration::try_minutes);
     match limit.filter(|limit| *limit <= MAX_TIME_LIMIT) {
         Some(limit) => Ok(Some(limit)),
         None => Err(ConfigError::InvalidValue {
@@ -52,11 +53,6 @@ pub fn parse_requested(field: &str, text: &str) -> Result<Option<Duration>, Conf
             ),
         }),
     }
-}
-
-/// `limit` rounded up to a whole minute, the finest that srun, salloc and REST ask for.
-pub fn whole_minutes(limit: Duration) -> Duration {
-    Duration::minutes((limit.num_seconds() + 59) / 60)
 }
 
 /// Reads a stored limit, brought into the range a job may have: older controllers stored any
@@ -93,7 +89,9 @@ mod tests {
     #[test]
     fn a_requested_limit_is_read_or_refused() {
         let read = |text| parse_requested("--time", text).map_err(|e| e.to_string());
-        assert_eq!(read("0:30"), Ok(Some(Duration::seconds(30))));
+        for (asked, minutes) in [("0", 0), ("0:01", 1), ("1:00", 1), ("1:01", 2)] {
+            assert_eq!(read(asked), Ok(Some(Duration::minutes(minutes))), "{asked}");
+        }
         assert_eq!(read("35791394"), Ok(Some(Duration::minutes(35_791_394))));
         for unlimited in ["UNLIMITED", "infinite", "-1"] {
             assert_eq!(read(unlimited), Ok(None), "{unlimited}");
@@ -102,19 +100,12 @@ mod tests {
             read("1 hour"),
             Err("invalid value for --time: 1 hour".into())
         );
-        // The second is a number of seconds that an i64 cannot hold.
-        for too_long in ["35791395", "200000000000000000"] {
+        // The first is within the maximum until it is rounded. The last is a number of seconds that
+        // an i64 cannot hold.
+        for too_long in ["35791394:01", "35791395", "200000000000000000"] {
             let refusal =
                 format!("invalid value for --time: {too_long} (must be at most 35791394 minutes)");
             assert_eq!(read(too_long), Err(refusal));
-        }
-    }
-
-    #[test]
-    fn a_limit_rounds_up_to_whole_minutes() {
-        for (seconds, minutes) in [(0, 0), (1, 1), (60, 1), (61, 2)] {
-            let rounded = whole_minutes(Duration::seconds(seconds));
-            assert_eq!(rounded, Duration::minutes(minutes), "{seconds}");
         }
     }
 

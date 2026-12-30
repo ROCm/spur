@@ -3,17 +3,22 @@
 
 mod auth_keys;
 mod boolean;
+mod capability;
 mod clap_exit;
 mod env_defaults;
 mod exec;
 mod exit_fmt;
 mod export_env;
 mod fabric_cli;
+#[cfg(test)]
+mod flag_inventory;
 mod format_engine;
 mod gres_fmt;
 mod image;
+mod input_env;
 mod interactive;
 mod job_id_arg;
+mod job_opts;
 mod jobtime;
 mod k8s;
 mod k8s_job_opts;
@@ -24,9 +29,9 @@ mod mock_controller;
 mod net;
 mod node;
 mod nodelist;
+mod opt_source;
 mod privilege;
 mod reason;
-mod resource_opts;
 mod sacct;
 mod sacctmgr;
 mod salloc;
@@ -39,7 +44,11 @@ mod sdiag;
 mod self_update;
 mod sinfo;
 mod smd;
+#[cfg(test)]
+mod snapshot;
 mod socket_mounts;
+#[cfg(test)]
+mod spec_inventory;
 mod sprio;
 mod squeue;
 mod sreport;
@@ -48,6 +57,7 @@ mod sshare;
 mod sstat;
 mod strigger;
 mod submitline;
+mod submitter;
 mod switches;
 mod timearg;
 mod timefmt;

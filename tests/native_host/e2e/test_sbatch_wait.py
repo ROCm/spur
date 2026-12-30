@@ -52,7 +52,7 @@ class TestSbatchWait:
         code, _ = cluster.sbatch_with_exit(
             [
                 "--wait", "--parsable", "--wrap", "sleep 3600",
-                "--time=0:00:10", "--export", "NONE",
+                "--time=1", "--export", "NONE",
             ]
         )
         assert code == 1

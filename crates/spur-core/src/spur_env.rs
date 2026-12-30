@@ -9,6 +9,74 @@
 
 use std::collections::HashMap;
 
+/// What Spur itself writes into the environment of a job or a hook, without the `SPUR_` or `SLURM_`
+/// prefix. sbatch and salloc must not read any of it as an option. [`SpurEnv`] asserts that its
+/// names are here; code that writes a variable without it has to add the name by hand.
+const WRITTEN_BY_SPUR: &[&str] = &[
+    "ARRAY_JOB_ID",
+    "ARRAY_TASK_ID",
+    "BURST_BUFFER",
+    "CONTROLLER_ADDR",
+    "CPUS_ON_NODE",
+    "CPUS_PER_GPU",
+    "CPUS_PER_TASK",
+    "CPU_BIND",
+    "EXPORT_ENV",
+    "GPU_BIND",
+    "HOOK_ENVIRON",
+    "HOOK_GROUP_TOKEN",
+    "IN_CONTAINER",
+    "JOBID",
+    "JOB_ACCOUNT",
+    "JOB_GID",
+    "JOB_GPUS",
+    "JOB_ID",
+    "JOB_MEMORY_MB",
+    "JOB_NAME",
+    "JOB_NICS",
+    "JOB_NODELIST",
+    "JOB_NUM_NODES",
+    "JOB_PARTITION",
+    "JOB_QOS",
+    "JOB_UID",
+    "JOB_USER",
+    "JOB_VNICS",
+    "JOB_WORK_DIR",
+    "K8S_API",
+    "K8S_NAME",
+    "LABEL",
+    "LOCALID",
+    "LOCAL_GPUS",
+    "MEM_PER_GPU",
+    "MPI_TYPE",
+    "NNODES",
+    "NODEID",
+    "NODELIST",
+    "NODE_RANK",
+    "NPROCS",
+    "NTASKS",
+    "PEER_NODES",
+    "PROCID",
+    "SCRIPT_CONTEXT",
+    "STEPID",
+    "STEP_ID",
+    "STEP_NUM_TASKS",
+    "SUBMIT_DIR",
+    "TARGET_NODE",
+    "TASKS_PER_NODE",
+    "TASK_OFFSET",
+];
+
+/// `name` without its `SPUR_` or `SLURM_` prefix, or `None` if it has neither.
+fn spur_name(name: &str) -> Option<&str> {
+    name.strip_prefix("SPUR_")
+        .or_else(|| name.strip_prefix("SLURM_"))
+}
+
+pub fn is_written_by_spur(name: &str) -> bool {
+    spur_name(name).is_some_and(|name| WRITTEN_BY_SPUR.contains(&name))
+}
+
 /// Accumulator for job environment variables. Handles the `SPUR_` / `SLURM_`
 /// prefix policy so callers don't have to duplicate twin insertions.
 pub struct SpurEnv {
@@ -22,10 +90,18 @@ impl SpurEnv {
         }
     }
 
+    fn assert_listed(name: &str) {
+        debug_assert!(
+            spur_name(name).is_none() || is_written_by_spur(name),
+            "{name} is missing from WRITTEN_BY_SPUR"
+        );
+    }
+
     /// Insert `name` and, if it starts with `SPUR`, a twin with the `SPUR`
     /// prefix replaced by `SLURM` (e.g. `SPUR_JOB_ID` → `SLURM_JOB_ID`)
     /// If `name` doesn't start with `SPUR`, only the original is inserted.
     pub fn set_with_slurm_twin(&mut self, name: &str, value: impl ToString) {
+        Self::assert_listed(name);
         let v = value.to_string();
         if let Some(rest) = name.strip_prefix("SPUR") {
             self.vars.insert(name.to_string(), v.clone());
@@ -37,6 +113,7 @@ impl SpurEnv {
 
     /// Insert a variable as-is.
     pub fn set(&mut self, name: &str, value: impl ToString) {
+        Self::assert_listed(name);
         self.vars.insert(name.to_string(), value.to_string());
     }
 
@@ -163,8 +240,8 @@ mod tests {
     fn into_map_drops_execution_credential_env() {
         let mut env = SpurEnv::new();
         env.set("SPUR_JOB_ID", "1");
-        env.set("SPUR_EXECUTION_CREDENTIAL", "secret");
-        env.set("SPUR_STEP_CREDENTIAL", "secret");
+        let submitted = ["SPUR_EXECUTION_CREDENTIAL", "SPUR_STEP_CREDENTIAL"];
+        env.extend(&submitted.map(|name| (name.into(), "secret".into())).into());
         let map = env.into_map();
         assert_eq!(map.get("SPUR_JOB_ID").unwrap(), "1");
         assert!(!map.contains_key("SPUR_EXECUTION_CREDENTIAL"));

@@ -7,7 +7,6 @@
 use clap::error::ErrorKind;
 use clap::Args;
 use spur_core::k8s_job::{K8sDistro, K8sJobSpec};
-use spur_proto::proto::K8sClusterSpec;
 
 const DEFAULT_CONTROL_PLANE: u32 = 1;
 
@@ -27,21 +26,16 @@ pub struct K8sJobArgs {
         value_name = "DISTRO",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "k0s",
-        overrides_with = "k8s"
+        default_missing_value = "k0s"
     )]
     pub k8s: Option<String>,
 
     /// The cluster's name, a DNS label; addresses it in `spur k8s kubeconfig NAME`
-    #[arg(long = "k8s-name", value_name = "NAME", overrides_with = "k8s_name")]
+    #[arg(long = "k8s-name", value_name = "NAME")]
     pub k8s_name: Option<String>,
 
     /// How many of the job's nodes are control-plane nodes: 1, 3 or 5 (default 1)
-    #[arg(
-        long = "k8s-control-plane",
-        value_name = "N",
-        overrides_with = "k8s_control_plane"
-    )]
+    #[arg(long = "k8s-control-plane", value_name = "N")]
     pub k8s_control_plane: Option<u32>,
 
     /// Set by `resolve`, so the flags are validated once.
@@ -53,7 +47,7 @@ pub struct K8sJobArgs {
 enum Resolution {
     #[default]
     Unresolved,
-    Resolved(Option<K8sClusterSpec>),
+    Resolved(Option<K8sJobSpec>),
 }
 
 /// The node and task request a cluster job is validated against.
@@ -138,7 +132,7 @@ impl K8sJobArgs {
 
     /// The validated request; `None` for an ordinary job. Fails when cluster flags were given but
     /// `resolve` never ran, so an unvalidated request is never submitted as an ordinary job.
-    pub fn spec(&self) -> anyhow::Result<Option<K8sClusterSpec>> {
+    pub fn spec(&self) -> anyhow::Result<Option<K8sJobSpec>> {
         match &self.resolution {
             Resolution::Resolved(spec) => Ok(spec.clone()),
             Resolution::Unresolved if self.is_set() => {
@@ -152,7 +146,7 @@ impl K8sJobArgs {
         self.k8s.is_some() || self.k8s_name.is_some() || self.k8s_control_plane.is_some()
     }
 
-    fn build(&self, num_nodes: u32) -> Result<Option<K8sClusterSpec>, K8sFlagError> {
+    fn build(&self, num_nodes: u32) -> Result<Option<K8sJobSpec>, K8sFlagError> {
         let Some(distro) = self.k8s.as_deref() else {
             if self.k8s_name.is_some() {
                 return Err(K8sFlagError::missing("--k8s-name requires --k8s"));
@@ -174,33 +168,14 @@ impl K8sJobArgs {
                  cluster is addressed by its name (spur k8s kubeconfig NAME)",
             ));
         };
-        let control_plane = self.k8s_control_plane.unwrap_or(DEFAULT_CONTROL_PLANE);
         let spec = K8sJobSpec {
             name,
             distro: K8sDistro::K0s,
-            control_plane,
+            control_plane: self.k8s_control_plane.unwrap_or(DEFAULT_CONTROL_PLANE),
             submit_grant_unverifiable: false,
         };
         spec.validate(num_nodes).map_err(K8sFlagError::invalid)?;
-        Ok(Some(K8sClusterSpec {
-            name: spec.name,
-            distro: spec.distro.as_str().to_string(),
-            control_plane,
-        }))
-    }
-
-    /// Takes each flag from `fallback` unless the command line set it; merges `#SBATCH`
-    /// directives under the command line.
-    pub fn merge_under(&mut self, cli_set: impl Fn(&str) -> bool, fallback: K8sJobArgs) {
-        if !cli_set("k8s") {
-            self.k8s = fallback.k8s;
-        }
-        if !cli_set("k8s_name") {
-            self.k8s_name = fallback.k8s_name;
-        }
-        if !cli_set("k8s_control_plane") {
-            self.k8s_control_plane = fallback.k8s_control_plane;
-        }
+        Ok(Some(spec))
     }
 }
 

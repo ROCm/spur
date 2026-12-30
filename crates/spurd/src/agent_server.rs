@@ -17342,6 +17342,23 @@ mod tests {
         );
     }
 
+    /// Joining would run the step in the file that the node has for the job's image.
+    #[test]
+    fn a_step_giving_another_file_of_the_jobs_image_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut step = job_image();
+        let path = dir.path().join(format!(
+            "{}.sqsh",
+            spur_net::oci::image_file_stem(&step.image)
+        ));
+        std::fs::write(&path, b"fake squashfs").unwrap();
+        step.image = path.to_str().unwrap().into();
+
+        let refusal = plan(Some(&step), &containerized_job_entry()).err();
+        let code = refusal.map(|status| status.code());
+        assert_eq!(code, Some(tonic::Code::FailedPrecondition));
+    }
+
     #[test]
     fn a_namespaced_parent_with_no_live_pid_is_not_joined() {
         let mut entry = batch_job_entry();

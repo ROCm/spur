@@ -23,7 +23,10 @@ from cluster import (
 MIB = 1024 * 1024
 CPU_CONFLICT = "--cpus-per-gpu cannot be combined with --cpus-per-task (-c)"
 MEM_CONFLICT = "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive"
-MEM_ENV_CONFLICT = "SBATCH_MEM, SBATCH_MEM_PER_CPU, and SBATCH_MEM_PER_GPU are mutually exclusive"
+MEM_ENV_CONFLICT = (
+    "SBATCH_MEM_PER_CPU, SBATCH_MEM_PER_GPU, and SBATCH_MEM_PER_NODE (or SBATCH_MEM) "
+    "are mutually exclusive"
+)
 
 
 def _sbatch_env(cluster, args: list[str], env: dict[str, str] | None = None) -> tuple[int, str]:

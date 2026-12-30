@@ -1,19 +1,20 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::env_defaults::{
-    apply_csv, apply_flag, apply_num, apply_num_opt_nonzero, apply_parsed_opt, apply_str,
-    apply_string, was_cli_set,
+use crate::env_defaults::{apply_flag, apply_str};
+use crate::image::resolve_srun_image;
+use crate::input_env::{self, SRUN};
+use crate::job_opts::{
+    license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
+    MEM_CONFLICT,
 };
-use crate::resource_opts::{
-    option_source, requests_gpus, require_gpus, surviving, OptionSource, CPU_CONFLICT, MEM_CONFLICT,
-};
+use crate::opt_source::{self, surviving, Source, Sources};
+use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
-use clap::{ArgMatches, CommandFactory, Parser};
+use clap::Parser;
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
-use spur_core::job_request::{effective_ntasks, parse_memory_mb};
-use spur_core::time_limit::{parse_requested, whole_minutes};
+use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, HOLD_SCRIPT};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, ContainerSpec,
@@ -24,92 +25,39 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const CONSTRAINT_HELP: &str = "Required node features and GPU predicates: \
+    gpu.<field><op><value>, same(gpu.<field>). GPU predicates apply to new allocations only; \
+    steps inherit the allocation binding";
+const CONTAINER_NAME_HELP: &str = "Named container (persists across steps in an allocation)";
+
 /// Run a parallel job (interactive or allocation-based).
 #[derive(Parser, Debug)]
-#[command(name = "srun", about = "Run a parallel job")]
+#[command(
+    name = "srun",
+    about = "Run a parallel job",
+    args_override_self = true,
+    mut_arg("constraint", |arg| arg.help(CONSTRAINT_HELP)),
+    mut_arg("container_name", |arg| arg.help(CONTAINER_NAME_HELP))
+)]
 pub struct SrunArgs {
-    /// Job name
-    #[arg(short = 'J', long)]
-    pub job_name: Option<String>,
+    #[command(flatten)]
+    pub job: JobOpts,
 
-    /// Partition
-    #[arg(short = 'p', long)]
-    pub partition: Option<String>,
+    #[command(flatten)]
+    pub placement: PlacementOpts,
 
-    /// Account
-    #[arg(short = 'A', long)]
-    pub account: Option<String>,
+    #[command(flatten)]
+    pub resources: ResourceOpts,
 
-    /// QoS
-    #[arg(short = 'q', long)]
-    pub qos: Option<String>,
+    #[command(flatten)]
+    pub process: ProcessOpts,
 
-    /// Number of nodes
-    #[arg(short = 'N', long, default_value = "1")]
-    pub nodes: u32,
-
-    /// Number of tasks (default: one per node)
-    #[arg(short = 'n', long)]
-    pub ntasks: Option<u32>,
-
-    /// Tasks per node
-    #[arg(long, overrides_with = "ntasks_per_node")]
-    pub ntasks_per_node: Option<u32>,
-
-    /// CPUs per task
-    #[arg(
-        short = 'c',
-        long,
-        overrides_with = "cpus_per_task",
-        value_parser = clap::value_parser!(u32).range(1..)
-    )]
-    pub cpus_per_task: Option<u32>,
-
-    /// Memory per node (e.g., "4G", "4096M")
-    #[arg(long)]
-    pub mem: Option<String>,
-
-    /// Memory per CPU
-    #[arg(long, overrides_with = "mem_per_cpu")]
-    pub mem_per_cpu: Option<String>,
-
-    /// CPUs per allocated GPU
-    #[arg(long, overrides_with = "cpus_per_gpu", value_parser = clap::value_parser!(u32).range(1..))]
-    pub cpus_per_gpu: Option<u32>,
-
-    /// Memory per allocated GPU (e.g., "8G")
-    #[arg(long, overrides_with = "mem_per_gpu")]
-    pub mem_per_gpu: Option<String>,
-
-    /// Time limit
-    #[arg(short = 't', long)]
-    pub time: Option<String>,
-
-    /// GRES
-    // Slurm semantics: comma-lists expand to multiple GRES; a repeated --gres
-    // replaces rather than accumulates (last wins).
-    #[arg(long, value_delimiter = ',', overrides_with = "gres")]
-    pub gres: Vec<String>,
+    #[command(flatten)]
+    pub container: ContainerOpts,
 
     /// Licenses (e.g., "fluent:5", "matlab:1")
     #[arg(short = 'L', long)]
     pub licenses: Vec<String>,
-
-    /// GPUs total across the job (e.g., "4" or "mi300x:4")
-    #[arg(short = 'G', long)]
-    pub gpus: Option<String>,
-
-    /// GPUs per node
-    #[arg(long)]
-    pub gpus_per_node: Option<String>,
-
-    /// GPUs per task
-    #[arg(long)]
-    pub gpus_per_task: Option<String>,
-
-    /// Working directory
-    #[arg(short = 'D', long)]
-    pub chdir: Option<String>,
 
     /// CPU binding (none, rank, map_cpu, mask_cpu; topology modes cores/threads/sockets/ldoms are not applied in step mode)
     #[arg(long)]
@@ -119,54 +67,9 @@ pub struct SrunArgs {
     #[arg(long)]
     pub gpu_bind: Option<String>,
 
-    /// Required node features and GPU predicates: gpu.<field><op><value>, same(gpu.<field>).
-    /// GPU predicates apply to new allocations only; steps inherit the allocation binding
-    #[arg(short = 'C', long)]
-    pub constraint: Option<String>,
-
-    /// Node list
-    #[arg(
-        short = 'w',
-        long,
-        overrides_with_all = ["nodelist", "nodefile"]
-    )]
-    pub nodelist: Option<String>,
-
-    /// Read the node list from a file
-    #[arg(
-        short = 'F',
-        long,
-        overrides_with_all = ["nodelist", "nodefile"]
-    )]
-    pub nodefile: Option<String>,
-
-    /// Exclude nodes
-    #[arg(short = 'x', long)]
-    pub exclude: Option<String>,
-
-    /// Target a named reservation
-    #[arg(long)]
-    pub reservation: Option<String>,
-
-    /// Exclusive node allocation
-    #[arg(long)]
-    pub exclusive: bool,
-
-    /// Most leaf switches for the allocation, and the longest to wait for them (count[@time])
-    #[arg(long)]
-    pub switches: Option<String>,
-
     /// MPI type (none, pmix). Inside an allocation, omit to inherit the job setting.
     #[arg(long)]
     pub mpi: Option<String>,
-
-    /// Stdout file path (supports %j for job ID)
-    #[arg(short = 'o', long)]
-    pub output: Option<String>,
-
-    /// Stderr file path (supports %j for job ID)
-    #[arg(short = 'e', long)]
-    pub error: Option<String>,
 
     /// Stdin file path
     #[arg(short = 'i', long)]
@@ -176,49 +79,6 @@ pub struct SrunArgs {
     #[arg(short = 'l', long)]
     pub label: bool,
 
-    // Container
-    /// Container image (OCI ref or squashfs path)
-    #[arg(long)]
-    pub container_image: Option<String>,
-
-    /// Container mounts, repeatable or comma-separated ("/src:/dst:ro", "tmpfs:/dst:size=1G")
-    #[arg(long)]
-    pub container_mounts: Vec<String>,
-
-    /// Working directory inside the container
-    #[arg(long)]
-    pub container_workdir: Option<String>,
-
-    /// Named container (persists across steps in an allocation)
-    #[arg(long)]
-    pub container_name: Option<String>,
-
-    /// Read-only container rootfs (not yet implemented; rejected at submission)
-    #[arg(long)]
-    pub container_readonly: bool,
-
-    /// Mount user home directory in container
-    #[arg(long)]
-    pub container_mount_home: bool,
-
-    /// Set environment variable inside container (KEY=VAL)
-    #[arg(long)]
-    pub container_env: Vec<String>,
-
-    /// Shell command run inside the container before the job script
-    #[arg(long)]
-    pub container_entrypoint: Option<String>,
-
-    /// Remap user to root inside container
-    #[arg(long)]
-    pub container_remap_root: bool,
-
-    /// Mount the node's credential mint socket into the container, so a nested
-    /// srun there can authenticate (anything in the container can then act on
-    /// the cluster as you)
-    #[arg(long)]
-    pub container_auth_socket: bool,
-
     /// Prolog script to run locally before step dispatch
     #[arg(long)]
     pub prolog: Option<String>,
@@ -226,10 +86,6 @@ pub struct SrunArgs {
     /// Epilog script to run locally after step completion
     #[arg(long)]
     pub epilog: Option<String>,
-
-    /// Export environment variables
-    #[arg(long, default_value = "ALL", overrides_with = "export")]
-    pub export: String,
 
     /// Accepted for Slurm/PRRTE compatibility (optional value form:
     /// --kill-on-bad-exit[=0|1]). Spur's agent supervisor unconditionally
@@ -283,8 +139,9 @@ pub async fn main() -> Result<()> {
 
 pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let submit_line = crate::submitline::render(&args);
-    let matches = crate::clap_exit::matches_or_exit(SrunArgs::command(), &args);
-    let mut args = crate::clap_exit::from_matches_or_exit::<SrunArgs>(&matches);
+    let (mut args, mut sources) = opt_source::parse::<SrunArgs>(&args).unwrap_or_else(|e| e.exit());
+
+    resolve_srun_env(&mut sources, &mut args)?;
 
     if args.jobid.is_some() && !args.overlap && !args.external_launcher {
         anyhow::bail!(
@@ -292,19 +149,18 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         );
     }
 
-    if args.container_readonly {
+    if args.container.container_readonly {
         return Err(spur_core::job_validate::SpecError::ReadOnlyContainer.into());
     }
 
-    resolve_srun_env(&matches, &mut args)?;
     crate::socket_mounts::refuse_ungranted_socket_mounts(
-        &args.container_mounts,
-        args.container_auth_socket,
+        &args.container.container_mounts,
+        args.container.container_auth_socket,
     )?;
-    args.nodelist = crate::nodelist::resolve(args.nodelist.take(), args.nodefile.take())?;
+    args.placement.read_nodefile()?;
 
     validate_step_constraints(
-        args.constraint.as_deref(),
+        args.placement.constraint.as_deref(),
         args.jobid.is_some()
             || std::env::var("SPUR_JOB_ID")
                 .ok()
@@ -329,14 +185,14 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     // isolation properties — the PTY path does not inherit daemon env).
     if let Some(job_id) = args.jobid {
         if !args.external_launcher {
-            refuse_typed_jobid_attach(&args, &matches)?;
+            refuse_typed_jobid_attach(&args, &sources)?;
             let warnings = step_unsupported_warnings(&args)
                 .into_iter()
-                .chain(pty_step_unsupported_warnings(&args, &matches));
+                .chain(pty_step_unsupported_warnings(&args, &sources));
             for warning in warnings {
                 eprintln!("{warning}");
             }
-            let node = first_node(args.nodelist.as_deref().unwrap_or_default());
+            let node = first_node(args.placement.nodelist.as_deref().unwrap_or_default());
             let channel = spur_client::auth::connect(&args.controller)
                 .await
                 .context("cannot connect to controller")?;
@@ -375,7 +231,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             .ok()
             .and_then(|id| id.parse::<u32>().ok())
             .is_some();
-    let resolved_mpi = resolve_srun_mpi(&args, &matches, step_mode)?;
+    let resolved_mpi = resolve_srun_mpi(&args, step_mode)?;
 
     if args.command.is_empty() {
         eprintln!("srun: no command specified");
@@ -391,10 +247,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         hooks.srun_epilog = Some(epilog.clone());
     }
 
-    let work_dir = args
-        .chdir
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap().to_string_lossy().into());
+    let work_dir = submitter::work_dir(args.process.chdir.as_deref(), std::env::current_dir)?;
 
     // SrunProlog: run locally before dispatching
     if let Some(ref srun_prolog) = hooks.srun_prolog {
@@ -411,19 +264,19 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
             args.external_launcher,
             "--jobid without --external-launcher should have taken the PTY path above"
         );
-        return run_as_step(&args, &matches, job_id, &hooks, &work_dir, &resolved_mpi).await;
+        return run_as_step(&args, &sources, job_id, &hooks, &work_dir, &resolved_mpi).await;
     }
 
     // Step mode: if running inside an allocation, create a step instead of a new job
     if let Ok(parent_job_id) = std::env::var("SPUR_JOB_ID") {
         if let Ok(job_id) = parent_job_id.parse::<u32>() {
-            return run_as_step(&args, &matches, job_id, &hooks, &work_dir, &resolved_mpi).await;
+            return run_as_step(&args, &sources, job_id, &hooks, &work_dir, &resolved_mpi).await;
         }
     }
 
     run_standalone_srun(
         &mut args,
-        &matches,
+        &sources,
         &hooks,
         &work_dir,
         &resolved_mpi,
@@ -442,10 +295,8 @@ fn validate_step_constraints(constraint: Option<&str>, step_mode: bool) -> Resul
 }
 
 /// Resolve `--mpi` for standalone srun vs step mode inside an allocation.
-fn resolve_srun_mpi(args: &SrunArgs, matches: &ArgMatches, step_mode: bool) -> Result<String> {
-    let mpi_explicit = was_cli_set(matches, "mpi")
-        || crate::env_defaults::env_first(&["SPUR_MPI_TYPE", "SLURM_MPI_TYPE"]).is_some();
-    if step_mode && !mpi_explicit && args.mpi.is_none() {
+fn resolve_srun_mpi(args: &SrunArgs, step_mode: bool) -> Result<String> {
+    if step_mode && args.mpi.is_none() {
         return Ok(String::new());
     }
     let raw = args.mpi.as_deref().unwrap_or(spur_core::mpi::MPI_NONE);
@@ -454,286 +305,29 @@ fn resolve_srun_mpi(args: &SrunArgs, matches: &ArgMatches, step_mode: bool) -> R
         .expect("list handled above"))
 }
 
-// srun inherits these from the allocation's exported SLURM_* vars, unlike
-// sbatch/salloc which have no input env for -c.
-const CPUS_PER_TASK_ENV: &[&str] = &["SPUR_CPUS_PER_TASK", "SLURM_CPUS_PER_TASK"];
-const CPUS_PER_GPU_ENV: &[&str] = &["SPUR_CPUS_PER_GPU", "SLURM_CPUS_PER_GPU"];
-const MEM_ENV: &[&str] = &["SPUR_MEM_PER_NODE", "SLURM_MEM_PER_NODE"];
-const MEM_PER_CPU_ENV: &[&str] = &["SPUR_MEM_PER_CPU", "SLURM_MEM_PER_CPU"];
-const MEM_PER_GPU_ENV: &[&str] = &["SPUR_MEM_PER_GPU", "SLURM_MEM_PER_GPU"];
-
-// Both members here have a real input env var, so (unlike sbatch/salloc) an
-// env-vs-env conflict is reachable; name the `SLURM_*` vars the allocation
-// actually exported.
-const CPU_ENV_CONFLICT: &str = "SLURM_CPUS_PER_TASK and SLURM_CPUS_PER_GPU are mutually exclusive";
-// Matches Slurm's own wording (src/common/slurm_opt.c's env-conflict fatal()).
-const MEM_ENV_CONFLICT: &str =
-    "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually exclusive";
-
-/// Apply environment-variable defaults to any flag not set on the command
-/// line. srun mirrors real Slurm: most flags read `SLURM_*` (inherited from an
-/// allocation's output vars), a few read genuine `SRUN_*`, and each also
-/// accepts its `SPUR_*` native twin. CLI always overrides env.
-fn resolve_srun_env(matches: &ArgMatches, args: &mut SrunArgs) -> Result<()> {
-    crate::switches::apply_env(
-        matches,
-        &mut args.switches,
-        &["SPUR_REQ_SWITCH", "SLURM_REQ_SWITCH"],
-        &["SPUR_WAIT4SWITCH", "SLURM_WAIT4SWITCH"],
+fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
+    args.placement.switches = crate::switches::resolve(
+        args.placement.switches.as_deref(),
+        SRUN.req_switch,
+        SRUN.wait4switch,
+        None,
     );
-    apply_str(
-        matches,
-        "job_name",
-        &["SPUR_JOB_NAME", "SLURM_JOB_NAME"],
-        &mut args.job_name,
-    );
-    apply_str(
-        matches,
-        "partition",
-        &[
-            "SPUR_PARTITION",
-            "SPUR_JOB_PARTITION",
-            "SLURM_PARTITION",
-            "SLURM_JOB_PARTITION",
-        ],
-        &mut args.partition,
-    );
-    apply_str(
-        matches,
-        "account",
-        &[
-            "SPUR_ACCOUNT",
-            "SPUR_JOB_ACCOUNT",
-            "SLURM_ACCOUNT",
-            "SLURM_JOB_ACCOUNT",
-        ],
-        &mut args.account,
-    );
-    apply_str(
-        matches,
-        "qos",
-        &["SPUR_QOS", "SPUR_JOB_QOS", "SLURM_QOS", "SLURM_JOB_QOS"],
-        &mut args.qos,
-    );
-    apply_num(
-        matches,
-        "nodes",
-        &[
-            "SPUR_NNODES",
-            "SPUR_JOB_NUM_NODES",
-            "SLURM_NNODES",
-            "SLURM_JOB_NUM_NODES",
-        ],
-        &mut args.nodes,
+    input_env::apply(
+        &SRUN,
+        sources,
+        &mut args.job,
+        &mut args.placement,
+        &mut args.resources,
     )?;
-    apply_parsed_opt(
-        matches,
-        "ntasks",
-        &["SPUR_NTASKS", "SPUR_NPROCS", "SLURM_NTASKS", "SLURM_NPROCS"],
-        &mut args.ntasks,
-    )?;
-    apply_parsed_opt(
-        matches,
-        "cpus_per_task",
-        CPUS_PER_TASK_ENV,
-        &mut args.cpus_per_task,
-    )?;
-    apply_str(matches, "mem", MEM_ENV, &mut args.mem);
-    apply_str(
-        matches,
-        "mem_per_cpu",
-        MEM_PER_CPU_ENV,
-        &mut args.mem_per_cpu,
-    );
-    apply_num_opt_nonzero(
-        matches,
-        "cpus_per_gpu",
-        CPUS_PER_GPU_ENV,
-        "--cpus-per-gpu",
-        &mut args.cpus_per_gpu,
-    )?;
-    apply_str(
-        matches,
-        "mem_per_gpu",
-        MEM_PER_GPU_ENV,
-        &mut args.mem_per_gpu,
-    );
-    apply_str(
-        matches,
-        "time",
-        &["SPUR_TIMELIMIT", "SLURM_TIMELIMIT"],
-        &mut args.time,
-    );
-    apply_csv(
-        matches,
-        "gres",
-        &["SPUR_GRES", "SLURM_GRES"],
-        &mut args.gres,
-    );
-    apply_str(
-        matches,
-        "gpus",
-        &["SPUR_GPUS", "SLURM_GPUS"],
-        &mut args.gpus,
-    );
-    apply_str(
-        matches,
-        "gpus_per_node",
-        &["SPUR_GPUS_PER_NODE", "SLURM_GPUS_PER_NODE"],
-        &mut args.gpus_per_node,
-    );
-    apply_str(
-        matches,
-        "gpus_per_task",
-        &["SPUR_GPUS_PER_TASK", "SLURM_GPUS_PER_TASK"],
-        &mut args.gpus_per_task,
-    );
-    apply_str(
-        matches,
-        "chdir",
-        &[
-            "SPUR_REMOTE_CWD",
-            "SPUR_WORKING_DIR",
-            "SLURM_REMOTE_CWD",
-            "SLURM_WORKING_DIR",
-        ],
-        &mut args.chdir,
-    );
-    apply_str(
-        matches,
-        "cpu_bind",
-        &["SPUR_CPU_BIND", "SLURM_CPU_BIND"],
-        &mut args.cpu_bind,
-    );
-    apply_str(
-        matches,
-        "gpu_bind",
-        &["SPUR_GPU_BIND", "SLURM_GPU_BIND"],
-        &mut args.gpu_bind,
-    );
-    apply_str(
-        matches,
-        "constraint",
-        &["SPUR_CONSTRAINT", "SLURM_CONSTRAINT"],
-        &mut args.constraint,
-    );
-    apply_str(
-        matches,
-        "reservation",
-        &["SPUR_RESERVATION", "SLURM_RESERVATION"],
-        &mut args.reservation,
-    );
-    apply_str(
-        matches,
-        "mpi",
-        &["SPUR_MPI_TYPE", "SLURM_MPI_TYPE"],
-        &mut args.mpi,
-    );
-    apply_flag(
-        matches,
-        "label",
-        &["SPUR_LABELIO", "SLURM_LABELIO"],
-        &mut args.label,
-    );
-    apply_str(
-        matches,
-        "output",
-        &["SPUR_OUTPUT", "SRUN_OUTPUT"],
-        &mut args.output,
-    );
-    apply_str(
-        matches,
-        "error",
-        &["SPUR_ERROR", "SRUN_ERROR"],
-        &mut args.error,
-    );
-    apply_str(
-        matches,
-        "input",
-        &["SPUR_INPUT", "SRUN_INPUT"],
-        &mut args.input,
-    );
-    apply_str(
-        matches,
-        "container_image",
-        &["SPUR_CONTAINER", "SRUN_CONTAINER"],
-        &mut args.container_image,
-    );
-    apply_str(
-        matches,
-        "prolog",
-        &["SPUR_PROLOG", "SLURM_PROLOG"],
-        &mut args.prolog,
-    );
-    apply_str(
-        matches,
-        "epilog",
-        &["SPUR_EPILOG", "SLURM_EPILOG"],
-        &mut args.epilog,
-    );
-    // Slurm's sbatch sets SLURM_EXPORT_ENV so nested steps inherit its mode.
-    // An explicit `srun --export=ALL` still wins, undoing an inherited NONE.
-    // SRUN_EXPORT_ENV is Slurm's srun-only override, taking precedence over the
-    // inherited SLURM_EXPORT_ENV.
-    apply_string(
-        matches,
-        "export",
-        &["SPUR_EXPORT_ENV", "SRUN_EXPORT_ENV", "SLURM_EXPORT_ENV"],
-        &mut args.export,
-    );
-
-    Ok(())
-}
-
-/// Resolve the CPU and memory per-GPU conflict groups with Slurm's
-/// option-source rule, for a standalone srun submitting a new job. Never
-/// called in step mode: a step inherits the allocation's own
-/// `SLURM_CPUS_PER_TASK`/`SLURM_CPUS_PER_GPU` pair, which must not conflict.
-fn resolve_job_option_conflicts(matches: &ArgMatches, args: &mut SrunArgs) -> Result<()> {
-    let src = |id: &str, env: &[&str], set: bool| option_source(was_cli_set(matches, id), env, set);
-
-    let keep = surviving(
-        &[
-            src(
-                "cpus_per_task",
-                CPUS_PER_TASK_ENV,
-                args.cpus_per_task.is_some(),
-            ),
-            src(
-                "cpus_per_gpu",
-                CPUS_PER_GPU_ENV,
-                args.cpus_per_gpu.is_some(),
-            ),
-        ],
-        CPU_CONFLICT,
-        CPU_ENV_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.cpus_per_task = None;
-    }
-    if !keep[1] {
-        args.cpus_per_gpu = None;
-    }
-
-    let keep = surviving(
-        &[
-            src("mem", MEM_ENV, args.mem.is_some()),
-            src("mem_per_cpu", MEM_PER_CPU_ENV, args.mem_per_cpu.is_some()),
-            src("mem_per_gpu", MEM_PER_GPU_ENV, args.mem_per_gpu.is_some()),
-        ],
-        MEM_CONFLICT,
-        MEM_ENV_CONFLICT,
-    )?;
-    if !keep[0] {
-        args.mem = None;
-    }
-    if !keep[1] {
-        args.mem_per_cpu = None;
-    }
-    if !keep[2] {
-        args.mem_per_gpu = None;
-    }
-
+    input_env::apply_process(&SRUN, sources, &mut args.process, &mut args.container);
+    apply_str(sources, "cpu_bind", SRUN.cpu_bind, &mut args.cpu_bind);
+    apply_str(sources, "gpu_bind", SRUN.gpu_bind, &mut args.gpu_bind);
+    apply_str(sources, "mpi", SRUN.mpi, &mut args.mpi);
+    apply_flag(sources, "label", SRUN.label, &mut args.label);
+    apply_flag(sources, "overlap", SRUN.overlap, &mut args.overlap);
+    apply_str(sources, "input", SRUN.input, &mut args.input);
+    apply_str(sources, "prolog", SRUN.prolog, &mut args.prolog);
+    apply_str(sources, "epilog", SRUN.epilog, &mut args.epilog);
     Ok(())
 }
 
@@ -746,8 +340,8 @@ struct ResolvedIoPaths {
 /// Resolve I/O paths from CLI args. When `-o` is set but `-e` is not,
 /// stderr follows stdout (Slurm default behavior).
 fn resolve_io_paths(args: &SrunArgs) -> ResolvedIoPaths {
-    let stdout = args.output.clone().unwrap_or_default();
-    let stderr = args.error.clone().unwrap_or_else(|| {
+    let stdout = args.process.output.clone().unwrap_or_default();
+    let stderr = args.process.error.clone().unwrap_or_else(|| {
         if stdout.is_empty() {
             String::new()
         } else {
@@ -771,7 +365,7 @@ fn srun_dispatch_environment(
     args: &SrunArgs,
     source: HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let mut environment = crate::export_env::resolve_export_env(&args.export, source);
+    let mut environment = crate::export_env::resolve_export_env(&args.process.export, source);
     if let Some(ref cpu_bind) = args.cpu_bind {
         environment.insert("SPUR_CPU_BIND".into(), cpu_bind.clone());
     }
@@ -786,199 +380,96 @@ fn srun_dispatch_environment(
 
 fn build_srun_job_spec(
     args: &SrunArgs,
-    work_dir: &str,
+    mut submitter: Submitter,
     io: &ResolvedIoPaths,
     mpi: &str,
     submit_line: &str,
 ) -> Result<JobSpec> {
-    // GPU requests use dedicated proto fields; --gres=gpu:* stays in gres.
-    let gres = args.gres.clone();
-    let gpus = crate::sbatch::parse_gpu_flag(args.gpus.as_deref())?;
-    let gpus_per_node = crate::sbatch::parse_gpu_flag(args.gpus_per_node.as_deref())?;
-    let gpus_per_task = crate::sbatch::parse_gpu_flag(args.gpus_per_task.as_deref())?;
-    crate::sbatch::validate_gpu_flags(
-        gpus.is_some(),
-        gpus_per_node.is_some(),
-        gpus_per_task.is_some(),
-        &gres,
-    )?;
-    require_gpus(
-        args.cpus_per_gpu.is_some(),
-        args.mem_per_gpu.is_some(),
-        requests_gpus(
-            gpus.is_some(),
-            gpus_per_node.is_some(),
-            gpus_per_task.is_some(),
-            &gres,
-        ),
-    )?;
-
-    let time_limit = args
-        .time
-        .as_deref()
-        .map(|time| parse_requested("--time", time))
-        .transpose()?
-        .flatten()
-        .map(|limit| prost_types::Duration {
-            seconds: whole_minutes(limit).num_seconds(),
-            nanos: 0,
-        });
-
-    let environment = srun_dispatch_environment(args, crate::export_env::submission_env("srun"));
-
-    let memory_mb = args
-        .mem
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-    let memory_per_cpu_mb = args
-        .mem_per_cpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-    let memory_per_gpu_mb = args
-        .mem_per_gpu
-        .as_ref()
-        .map(|m| parse_memory_mb(m))
-        .transpose()?
-        .unwrap_or(0);
-
     // A --pty job's own placeholder never runs the command — the interactive
     // session does, via its own CreateJobStep + container spec — so giving the
     // placeholder the same script and container image just runs it a second,
     // unwatched time in a redundant container. Give it an inert placeholder.
-    let (script, container) = if args.pty {
-        ("#!/bin/bash\nsleep infinity\n".to_string(), None)
+    let script = if args.pty {
+        HOLD_SCRIPT.to_owned()
     } else {
-        (build_command_script(&args.command)?, Some(args))
+        build_command_script(&args.command)?
     };
+    submitter.environment = srun_dispatch_environment(args, submitter.environment);
 
-    let (req_switch, wait4switch) = crate::switches::to_proto(args.switches.as_deref())?;
-
-    Ok(JobSpec {
-        req_switch,
-        wait4switch,
-        name: args
-            .job_name
-            .clone()
-            .unwrap_or_else(|| args.command[0].clone()),
-        partition: args.partition.clone().unwrap_or_default(),
-        account: args.account.clone().unwrap_or_default(),
-        qos: args.qos.clone().unwrap_or_default(),
-        user: crate::interactive::current_user()?,
-        uid: nix::unistd::getuid().as_raw(),
-        gid: nix::unistd::getgid().as_raw(),
-        num_nodes: args.nodes,
-        num_tasks: effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
-        tasks_per_node: args.ntasks_per_node.unwrap_or(0),
-        cpus_per_task: args.cpus_per_task.unwrap_or(0),
-        memory_per_node_mb: memory_mb,
-        memory_per_cpu_mb,
-        gres,
-        gpus,
-        gpus_per_node,
-        gpus_per_task,
+    let mut request = submitter.request(Work::Srun {
         script,
-        work_dir: work_dir.to_string(),
-        stdout_path: io.stdout.clone(),
-        stderr_path: io.stderr.clone(),
-        stdin_path: io.stdin.clone(),
-        environment,
-        time_limit,
-        constraint: args.constraint.clone().unwrap_or_default(),
-        submit_line: submit_line.to_string(),
-        nodelist: args.nodelist.clone().unwrap_or_default(),
-        exclude: args.exclude.clone().unwrap_or_default(),
-        reservation: args.reservation.clone().unwrap_or_default(),
-        exclusive: args.exclusive,
-        mpi: mpi.to_string(),
-        licenses: args.licenses.clone(),
-        container_image: container
-            .and_then(|a| a.container_image.clone())
-            .unwrap_or_default(),
-        container_mounts: container
-            .map(|a| a.container_mounts.clone())
-            .unwrap_or_default(),
-        container_workdir: container
-            .and_then(|a| a.container_workdir.clone())
-            .unwrap_or_default(),
-        container_name: container
-            .and_then(|a| a.container_name.clone())
-            .unwrap_or_default(),
-        container_readonly: container.is_some_and(|a| a.container_readonly),
-        container_mount_home: container.is_some_and(|a| a.container_mount_home),
-        container_env: container
-            .map(|a| {
-                a.container_env
-                    .iter()
-                    .filter_map(|s| {
-                        s.split_once('=')
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        container_entrypoint: container
-            .and_then(|a| a.container_entrypoint.clone())
-            .unwrap_or_default(),
-        container_remap_root: container.is_some_and(|a| a.container_remap_root),
-        container_auth_socket: container.is_some_and(|a| a.container_auth_socket),
-        srun_job: true,
         pty: args.pty,
-        client_keepalive: true,
-        cpus_per_gpu: args.cpus_per_gpu,
-        memory_per_gpu_mb,
-        ..Default::default()
-    })
+    });
+    let name = args.command.first().cloned().unwrap_or_default();
+    args.job.apply(&mut request, name)?;
+    args.placement.apply(&mut request)?;
+    args.resources.apply(&mut request)?;
+    if !args.pty {
+        args.container.apply(&mut request, resolve_srun_image);
+    }
+
+    let spec = &mut request.spec;
+    spec.submit_line = Some(submit_line.to_owned());
+    spec.gres.extend(license_gres(&args.licenses));
+    spec.stdout_path = Some(io.stdout.clone());
+    spec.stderr_path = Some(io.stderr.clone());
+    spec.stdin_path = Some(io.stdin.clone());
+    spec.mpi = Some(mpi.to_owned());
+    Ok(request.into_spec()?.to_wire())
+}
+
+/// What a standalone srun submits for `argv`.
+#[cfg(test)]
+pub(crate) fn spec_of(argv: &[&str], mut submitter: Submitter) -> Result<JobSpec> {
+    let (mut args, mut sources) = opt_source::parse::<SrunArgs>(argv)?;
+    resolve_srun_env(&mut sources, &mut args)?;
+    args.resources.settle_conflicts(&sources, &SRUN)?;
+    let mpi = resolve_srun_mpi(&args, false)?;
+    let io = resolve_io_paths(&args);
+    let current = submitter.work_dir;
+    let chdir = args.process.chdir.as_deref();
+    submitter.work_dir = submitter::work_dir(chdir, || Ok(current.into()))?;
+    build_srun_job_spec(&args, submitter, &io, &mpi, "srun --test")
 }
 
 /// Build the step's `ContainerSpec` from srun's container flags. Returns `None`
 /// when no image is requested, so the step inherits the parent job's container
 /// config (or runs on the host). srun does not surface name/readonly/entrypoint.
 fn container_spec_from_srun_args(args: &SrunArgs) -> Option<ContainerSpec> {
-    let image = args.container_image.clone()?;
-    if image.is_empty() {
-        return None;
-    }
     Some(ContainerSpec {
-        image,
-        mounts: args.container_mounts.clone(),
-        workdir: args.container_workdir.clone().unwrap_or_default(),
-        name: args.container_name.clone().unwrap_or_default(),
+        image: args.container.image(resolve_srun_image)?,
+        mounts: args.container.container_mounts.clone(),
+        workdir: args.container.container_workdir.clone().unwrap_or_default(),
+        name: args.container.container_name.clone().unwrap_or_default(),
         // --container-readonly is rejected at submission (a no-op today), so it
         // never reaches here as true.
         readonly: false,
-        mount_home: args.container_mount_home,
-        env: args
-            .container_env
-            .iter()
-            .filter_map(|s| {
-                s.split_once('=')
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-            })
-            .collect(),
-        entrypoint: args.container_entrypoint.clone().unwrap_or_default(),
-        remap_root: args.container_remap_root,
-        auth_socket: args.container_auth_socket,
+        mount_home: args.container.container_mount_home,
+        env: args.container.env(),
+        entrypoint: args
+            .container
+            .container_entrypoint
+            .clone()
+            .unwrap_or_default(),
+        remap_root: args.container.container_remap_root,
+        auth_socket: args.container.container_auth_socket,
     })
 }
 
 /// What a step inside an allocation takes for itself, from the resource flags
 /// typed on this command line. An allocation exports its own sizing into every
 /// step's environment, so values that arrive only through env stay shared.
-fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Option<StepResources>> {
-    let cli = |id: &str| was_cli_set(matches, id);
+fn step_resources_from_cli(args: &SrunArgs, sources: &Sources) -> Result<Option<StepResources>> {
+    let cli = |id: &str| sources.is_cli(id);
+    // Only typed flags count here, so an env-vs-env conflict can't fire; the
+    // env message is never shown.
     let explicit = |id: &str| {
         if cli(id) {
-            OptionSource::Explicit
+            Source::Cli
         } else {
-            OptionSource::Unset
+            Source::Default
         }
     };
-    // Every source here is `explicit` or `Unset` (never `Env`), so an
-    // env-vs-env conflict can't fire; the env message is never shown.
     surviving(
         &[explicit("cpus_per_task"), explicit("cpus_per_gpu")],
         CPU_CONFLICT,
@@ -995,12 +486,17 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
     )?;
 
     let memory_mb = if cli("mem") {
-        args.mem.as_deref().map(parse_memory_mb).transpose()?
+        args.resources
+            .mem
+            .as_deref()
+            .map(parse_memory_mb)
+            .transpose()?
     } else {
         None
     };
     let memory_per_cpu_mb = if cli("mem_per_cpu") {
-        args.mem_per_cpu
+        args.resources
+            .mem_per_cpu
             .as_deref()
             .map(parse_memory_mb)
             .transpose()?
@@ -1008,7 +504,8 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
         None
     };
     let memory_per_gpu_mb = if cli("mem_per_gpu") {
-        args.mem_per_gpu
+        args.resources
+            .mem_per_gpu
             .as_deref()
             .map(parse_memory_mb)
             .transpose()?
@@ -1022,14 +519,14 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
             _ => Ok(None),
         }
     };
-    let gpus = gpu_flag("gpus", &args.gpus)?;
-    let gpus_per_task = gpu_flag("gpus_per_task", &args.gpus_per_task)?;
+    let gpus = gpu_flag("gpus", &args.resources.gpus)?;
+    let gpus_per_task = gpu_flag("gpus_per_task", &args.resources.gpus_per_task)?;
     let gres_gpus = if cli("gres") {
-        step_gres_gpu_request(&args.gres)
+        step_gres_gpu_request(&args.resources.gres)
     } else {
         None
     };
-    let gpus_per_node = gpu_flag("gpus_per_node", &args.gpus_per_node)?;
+    let gpus_per_node = gpu_flag("gpus_per_node", &args.resources.gpus_per_node)?;
     let form_count = [&gpus, &gpus_per_task, &gres_gpus, &gpus_per_node]
         .iter()
         .filter(|f| f.is_some())
@@ -1048,17 +545,20 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
         .unwrap_or_default();
 
     let mut resources = StepResources {
-        cpus_per_task: args.cpus_per_task.filter(|_| cli("cpus_per_task")),
+        cpus_per_task: args
+            .resources
+            .cpus_per_task
+            .filter(|_| cli("cpus_per_task")),
         memory_mb,
         gpus: gpus.map(|(_, c)| c),
         gpus_per_node: gpus_per_node.map(|(_, c)| c).or(gres_gpus.map(|(_, c)| c)),
         gpus_per_task: gpus_per_task.map(|(_, c)| c),
-        cpus_per_gpu: args.cpus_per_gpu.filter(|_| cli("cpus_per_gpu")),
+        cpus_per_gpu: args.resources.cpus_per_gpu.filter(|_| cli("cpus_per_gpu")),
         memory_per_gpu_mb,
         memory_per_cpu_mb,
         gpu_type,
         gres: if cli("gres") {
-            step_gres_nic_requests(&args.gres)?
+            step_gres_nic_requests(&args.resources.gres)?
         } else {
             Vec::new()
         },
@@ -1072,10 +572,10 @@ fn step_resources_from_cli(args: &SrunArgs, matches: &ArgMatches) -> Result<Opti
     if typed && !cpu_typed {
         // As Slurm, a step sizes CPUs (and --mem-per-cpu) from the job's
         // exported values when it gives no CPU flag of its own.
-        if gpu_form && args.cpus_per_gpu.is_some_and(|n| n > 0) {
-            resources.cpus_per_gpu = args.cpus_per_gpu;
+        if gpu_form && args.resources.cpus_per_gpu.is_some_and(|n| n > 0) {
+            resources.cpus_per_gpu = args.resources.cpus_per_gpu;
         } else {
-            resources.cpus_per_task = args.cpus_per_task.filter(|n| *n > 0);
+            resources.cpus_per_task = args.resources.cpus_per_task.filter(|n| *n > 0);
         }
     }
 
@@ -1136,8 +636,8 @@ fn step_gres_nic_requests(gres: &[String]) -> Result<Vec<StepGres>> {
 /// to a running job: it shares the job's resources, so there is nothing to
 /// carve out. Must run before `SrunProlog` and before any warning prints —
 /// nothing else about this invocation should happen until this check passes.
-fn refuse_typed_jobid_attach(args: &SrunArgs, matches: &ArgMatches) -> Result<()> {
-    if step_resources_from_cli(args, matches)?.is_some() {
+fn refuse_typed_jobid_attach(args: &SrunArgs, sources: &Sources) -> Result<()> {
+    if step_resources_from_cli(args, sources)?.is_some() {
         anyhow::bail!(
             "srun --jobid attach shares the job's resources; drop -c/--mem*/--cpus-per-gpu/--gpus*/--gres"
         );
@@ -1152,7 +652,7 @@ async fn require_step_resources_capability(
     client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     resources: &StepResources,
 ) -> Result<()> {
-    crate::resource_opts::require_controller_capability(
+    crate::capability::require_controller_capability(
         client,
         spur_core::node::CAP_STEP_RESOURCES,
         "the controller does not support step resources (-c/--mem*/--cpus-per-gpu/--gpus*/--gres on a step); upgrade spurctld or run the step without them",
@@ -1161,7 +661,7 @@ async fn require_step_resources_capability(
     if !spur_core::step_shape::names_nics(resources) {
         return Ok(());
     }
-    crate::resource_opts::require_controller_capability(
+    crate::capability::require_controller_capability(
         client,
         spur_core::node::CAP_STEP_NICS,
         "the controller does not support NICs for a step (--gres=nic/vnic on a step); upgrade spurctld or run the step without them",
@@ -1461,13 +961,17 @@ async fn dispatch_step(
     let work_dir = params.work_dir;
     let io = params.io;
     let step_mpi = params.mpi;
-    let ntasks = effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes);
+    let ntasks = effective_ntasks(
+        args.resources.ntasks,
+        args.resources.ntasks_per_node,
+        args.resources.nodes,
+    );
     let created = client
         .create_job_step(CreateJobStepRequest {
             job_id,
             command: args.command.clone(),
             num_tasks: ntasks,
-            cpus_per_task: args.cpus_per_task.unwrap_or(1),
+            cpus_per_task: args.resources.cpus_per_task.unwrap_or(1),
             overlap: args.overlap,
             pty: false,
             winsize: None,
@@ -1785,22 +1289,25 @@ async fn dispatch_step_cancellable(
 
 async fn run_standalone_srun(
     args: &mut SrunArgs,
-    matches: &ArgMatches,
+    sources: &Sources,
     hooks: &HooksConfig,
     work_dir: &str,
     mpi: &str,
     submit_line: &str,
 ) -> Result<()> {
-    resolve_job_option_conflicts(matches, args)?;
+    // Not for a step: it inherits both SLURM_CPUS_PER_TASK and SLURM_CPUS_PER_GPU from an
+    // allocation that has them, and those must not conflict.
+    args.resources.settle_conflicts(sources, &SRUN)?;
     let args: &SrunArgs = args;
     let io = resolve_io_paths(args);
     let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
     let mut client = SlurmControllerClient::new(channel);
-    let job_spec = build_srun_job_spec(args, work_dir, &io, mpi, submit_line)?;
+    let submitter = Submitter::current("srun", work_dir.to_owned())?;
+    let job_spec = build_srun_job_spec(args, submitter, &io, mpi, submit_line)?;
     let submit_user = job_spec.user.clone();
-    crate::resource_opts::require_per_gpu_options_capability(
+    crate::capability::require_per_gpu_options_capability(
         &mut client,
         job_spec.cpus_per_gpu,
         job_spec.memory_per_gpu_mb,
@@ -2598,11 +2105,11 @@ fn step_unsupported_warnings(args: &SrunArgs) -> Vec<String> {
     warnings
 }
 
-/// Flags a `--pty` step drops. Sizing reads `matches`, not `args`: salloc exports
+/// Flags a `--pty` step drops. Sizing reads `sources`, not `args`: salloc exports
 /// SPUR_NTASKS into every step, so `args` would warn about flags nobody typed.
-fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<String> {
+fn pty_step_unsupported_warnings(args: &SrunArgs, sources: &Sources) -> Vec<String> {
     let mut warnings = Vec::new();
-    if args.output.is_some() || args.error.is_some() {
+    if args.process.output.is_some() || args.process.error.is_some() {
         warnings.push(
             "srun: warning: --output/--error are not applied to a --pty step; \
              output streams to the terminal"
@@ -2612,7 +2119,7 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<S
 
     let sized = ["ntasks", "ntasks_per_node", "nodes"]
         .iter()
-        .any(|id| crate::env_defaults::was_cli_set(matches, id));
+        .any(|id| sources.is_cli(id));
     if sized {
         warnings.push(
             "srun: warning: --pty runs a single task on one node; \
@@ -2633,7 +2140,7 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<S
         "gpus_per_task",
     ]
     .iter()
-    .any(|id| crate::env_defaults::was_cli_set(matches, id));
+    .any(|id| sources.is_cli(id));
     if own_resources {
         warnings.push(
             "srun: warning: a --pty step runs with its job's CPUs, memory and devices; \
@@ -2642,13 +2149,18 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<S
         );
     }
 
-    let nodelist = args.nodelist.as_deref().unwrap_or_default().trim();
+    let nodelist = args
+        .placement
+        .nodelist
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
     if nodelist.contains(',') {
         warnings.push(
             "srun: warning: --pty runs on one node; using the first entry of --nodelist".into(),
         );
     }
-    if args.chdir.is_some() {
+    if args.process.chdir.is_some() {
         warnings.push(
             "srun: warning: --chdir does not move a --pty step; it starts in the job's \
              working directory"
@@ -2661,8 +2173,8 @@ fn pty_step_unsupported_warnings(args: &SrunArgs, matches: &ArgMatches) -> Vec<S
     let env_scoped = args.cpu_bind.is_some()
         || args.gpu_bind.is_some()
         || args.label
-        || crate::env_defaults::was_cli_set(matches, "mpi")
-        || crate::env_defaults::was_cli_set(matches, "export");
+        || sources.is_cli("mpi")
+        || sources.is_cli("export");
     if env_scoped {
         warnings.push(
             "srun: warning: a --pty step runs in the job's environment; \
@@ -2684,7 +2196,7 @@ enum StepDispatchKind {
 fn step_dispatch_kind(args: &SrunArgs) -> StepDispatchKind {
     if args.pty {
         return StepDispatchKind::Interactive {
-            node: first_node(args.nodelist.as_deref().unwrap_or_default()),
+            node: first_node(args.placement.nodelist.as_deref().unwrap_or_default()),
         };
     }
     StepDispatchKind::Buffered
@@ -2704,7 +2216,7 @@ fn validate_step_cpu_bind(environment: &HashMap<String, String>, ntasks: u32) ->
 
 async fn run_as_step(
     args: &SrunArgs,
-    matches: &ArgMatches,
+    sources: &Sources,
     job_id: u32,
     hooks: &HooksConfig,
     work_dir: &str,
@@ -2717,7 +2229,7 @@ async fn run_as_step(
         StepDispatchKind::Buffered => Vec::new(),
         StepDispatchKind::Interactive { .. } => step_unsupported_warnings(args)
             .into_iter()
-            .chain(pty_step_unsupported_warnings(args, matches))
+            .chain(pty_step_unsupported_warnings(args, sources))
             .collect(),
     };
     for warning in warnings {
@@ -2751,12 +2263,14 @@ async fn run_as_step(
         std::process::exit(result?);
     }
 
-    let resources = step_resources_from_cli(args, matches)?;
+    let resources = step_resources_from_cli(args, sources)?;
     if let Some(r) = &resources {
-        let known_step_nodes = was_cli_set(matches, "nodes")
-            .then_some(args.nodes)
+        let known_step_nodes = sources
+            .is_cli("nodes")
+            .then_some(args.resources.nodes)
             .or_else(|| {
-                args.nodelist
+                args.placement
+                    .nodelist
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .and_then(|pattern| spur_core::hostlist::expand(pattern).ok())
@@ -2768,8 +2282,8 @@ async fn run_as_step(
     }
     let step_params = StepDispatchParams {
         args,
-        explicit_num_nodes: was_cli_set(matches, "nodes").then_some(args.nodes),
-        requested_nodelist: args.nodelist.as_deref(),
+        explicit_num_nodes: sources.is_cli("nodes").then_some(args.resources.nodes),
+        requested_nodelist: args.placement.nodelist.as_deref(),
         work_dir,
         io: &io,
         mpi: step_mpi,
@@ -2827,7 +2341,17 @@ fn srun_hook_context(script_context: &str, work_dir: &str) -> spur_core::hooks::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::FromArgMatches;
+    use clap::CommandFactory;
+
+    #[test]
+    fn a_repeated_option_takes_its_last_value() {
+        let argv = ["srun", "-p", "a", "-N1", "--pty", "-p", "b", "-N2", "--pty"];
+        let argv = argv.into_iter().chain(["hostname"]);
+        let args = SrunArgs::try_parse_from(argv).expect("repeats are not an error in Slurm");
+        assert_eq!(args.job.partition.as_deref(), Some("b"));
+        assert_eq!(args.resources.nodes, 2);
+        assert_eq!(args.command, ["hostname"]);
+    }
 
     /// Step id 0 is the controller's first user step id (`allocate_step_id`
     /// starts at 0), so a step 0 left waiting must still be abandoned.
@@ -2845,23 +2369,23 @@ mod tests {
     /// warns that container options are dropped.
     #[test]
     fn pty_step_does_not_warn_on_container_image() {
-        let (args, matches) =
+        let (args, sources) =
             parse_srun(&["srun", "--pty", "--container-image", "img.sqsh", "bash"]);
-        assert!(pty_step_unsupported_warnings(&args, &matches).is_empty());
+        assert!(pty_step_unsupported_warnings(&args, &sources).is_empty());
         assert!(step_unsupported_warnings(&args).is_empty());
     }
 
     #[test]
     fn pty_step_does_not_warn_on_container_flags() {
         // Container modifiers ride the interactive path too, so they no longer warn.
-        let (args, matches) = parse_srun(&["srun", "--pty", "--container-mounts", "/a:/b", "bash"]);
-        assert!(pty_step_unsupported_warnings(&args, &matches).is_empty());
+        let (args, sources) = parse_srun(&["srun", "--pty", "--container-mounts", "/a:/b", "bash"]);
+        assert!(pty_step_unsupported_warnings(&args, &sources).is_empty());
     }
 
     #[test]
     fn a_comma_mount_list_stays_one_value() {
         let (args, _) = parse_srun(&["srun", "--container-mounts=/a:/a,/b:/b", "true"]);
-        assert_eq!(args.container_mounts, vec!["/a:/a,/b:/b"]);
+        assert_eq!(args.container.container_mounts, vec!["/a:/a,/b:/b"]);
     }
 
     #[test]
@@ -2889,20 +2413,15 @@ mod tests {
         assert!(validate_step_constraints(None, true).is_ok());
     }
 
-    /// Parse the way `main_with_args` does, so tests see the same `ArgMatches`
-    /// the warning helpers consult for "did the user actually type this?".
-    fn parse_srun(argv: &[&str]) -> (SrunArgs, ArgMatches) {
-        let matches = SrunArgs::command()
-            .try_get_matches_from(argv)
-            .expect("parse failed");
-        let args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        (args, matches)
+    /// As in `main_with_args`, with the sources that tell what was typed.
+    fn parse_srun(argv: &[&str]) -> (SrunArgs, Sources) {
+        opt_source::parse(argv).expect("parse failed")
     }
 
     #[test]
     fn pty_step_warns_on_output_redirect() {
-        let (args, matches) = parse_srun(&["srun", "--pty", "-o", "out.txt", "bash"]);
-        let warnings = pty_step_unsupported_warnings(&args, &matches);
+        let (args, sources) = parse_srun(&["srun", "--pty", "-o", "out.txt", "bash"]);
+        let warnings = pty_step_unsupported_warnings(&args, &sources);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("--output/--error"));
     }
@@ -2914,8 +2433,8 @@ mod tests {
             &["srun", "--pty", "-N", "2", "bash"][..],
             &["srun", "--pty", "--ntasks-per-node", "2", "bash"][..],
         ] {
-            let (args, matches) = parse_srun(argv);
-            let warnings = pty_step_unsupported_warnings(&args, &matches);
+            let (args, sources) = parse_srun(argv);
+            let warnings = pty_step_unsupported_warnings(&args, &sources);
             assert_eq!(warnings.len(), 1, "{argv:?}");
             assert!(warnings[0].contains("single task on one node"), "{argv:?}");
         }
@@ -2930,25 +2449,22 @@ mod tests {
         std::env::set_var("SPUR_NTASKS", "4");
         std::env::set_var("SPUR_CPUS_PER_TASK", "8");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "--pty", "bash"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "--pty", "bash"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        assert_eq!(args.ntasks, Some(4), "env must reach args");
-        assert!(pty_step_unsupported_warnings(&args, &matches).is_empty());
+        assert_eq!(args.resources.ntasks, Some(4), "env must reach args");
+        assert!(pty_step_unsupported_warnings(&args, &sources).is_empty());
     }
 
     #[test]
     fn a_step_with_no_resource_flags_shares_its_job() {
-        let (args, matches) = parse_srun(&["srun", "--container-image", "img.sqsh", "true"]);
-        assert_eq!(step_resources_from_cli(&args, &matches).unwrap(), None);
+        let (args, sources) = parse_srun(&["srun", "--container-image", "img.sqsh", "true"]);
+        assert_eq!(step_resources_from_cli(&args, &sources).unwrap(), None);
     }
 
     #[test]
     fn typed_resource_flags_become_the_steps_own_share() {
-        let (args, matches) = parse_srun(&[
+        let (args, sources) = parse_srun(&[
             "srun",
             "-n",
             "2",
@@ -2960,7 +2476,7 @@ mod tests {
             "1",
             "true",
         ]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.cpus_per_task, Some(4));
         assert_eq!(resources.memory_mb, Some(8192));
         assert_eq!(resources.gpus_per_node, Some(1));
@@ -2970,20 +2486,20 @@ mod tests {
 
     #[test]
     fn a_gpu_gres_is_a_per_node_count_and_zero_gpus_is_a_request() {
-        let (args, matches) = parse_srun(&["srun", "--gres", "gpu:2", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--gres", "gpu:2", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.gpus_per_node, Some(2));
 
-        let (args, matches) = parse_srun(&["srun", "--gpus", "0", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--gpus", "0", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.gpus, Some(0), "zero means no GPU, not no request");
     }
 
     #[test]
     fn nic_gres_entries_become_step_nic_requests() {
-        let (args, matches) =
+        let (args, sources) =
             parse_srun(&["srun", "--gres=gpu:2,nic:pollara400:2,vnic,fpga:1", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.gpus_per_node, Some(2));
         assert_eq!(
             resources.gres,
@@ -3009,16 +2525,16 @@ mod tests {
             &["srun", "--gres=nic:pollara400:x", "true"][..],
             &["srun", "--gpus=2", "--gres=vnic:a:b:c", "true"],
         ] {
-            let (args, matches) = parse_srun(argv);
-            let err = step_resources_from_cli(&args, &matches).unwrap_err();
+            let (args, sources) = parse_srun(argv);
+            let err = step_resources_from_cli(&args, &sources).unwrap_err();
             assert!(err.to_string().contains("NIC request"), "{argv:?}: {err}");
         }
     }
 
     #[test]
     fn a_nic_only_step_and_a_zero_nic_count_are_requests() {
-        let (args, matches) = parse_srun(&["srun", "--gres", "vnic:0", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--gres", "vnic:0", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.gres.len(), 1);
         assert_eq!(resources.gres[0].count, 0);
         assert!(spur_core::step_shape::names_nics(&resources));
@@ -3029,24 +2545,21 @@ mod tests {
     fn gres_inherited_from_the_allocation_env_is_not_a_nic_request() {
         let env = EnvGuard::new();
         env.set("SLURM_GRES", "nic:2");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
-        assert_eq!(args.gres, vec!["nic:2"], "env must reach args");
-        assert_eq!(step_resources_from_cli(&args, &matches).unwrap(), None);
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
+        assert_eq!(args.resources.gres, vec!["nic:2"], "env must reach args");
+        assert_eq!(step_resources_from_cli(&args, &sources).unwrap(), None);
     }
 
     #[test]
     fn a_step_can_pick_a_gpu_type_but_not_two_request_forms() {
-        let (args, matches) = parse_srun(&["srun", "--gpus", "mi300x:1", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--gpus", "mi300x:1", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.gpu_type, "mi300x");
         assert_eq!(resources.gpus, Some(1));
 
-        let (args, matches) = parse_srun(&["srun", "--gres", "gpu:mi300x:2", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--gres", "gpu:mi300x:2", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.gpu_type, "mi300x");
         assert_eq!(resources.gpus_per_node, Some(2));
 
@@ -3054,9 +2567,9 @@ mod tests {
             &["srun", "--gpus", "1", "--gpus-per-node", "1", "true"][..],
             &["srun", "--gres", "gpu:1", "--gpus-per-task", "1", "true"],
         ] {
-            let (args, matches) = parse_srun(argv);
+            let (args, sources) = parse_srun(argv);
             assert!(
-                step_resources_from_cli(&args, &matches).is_err(),
+                step_resources_from_cli(&args, &sources).is_err(),
                 "{argv:?}"
             );
         }
@@ -3064,8 +2577,8 @@ mod tests {
 
     #[test]
     fn typed_cpus_and_mem_per_gpu_flags_are_filled() {
-        let (args, matches) = parse_srun(&["srun", "--cpus-per-gpu", "4", "--gpus", "1", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--cpus-per-gpu", "4", "--gpus", "1", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.cpus_per_gpu, Some(4));
         assert_eq!(resources.gpus, Some(1));
     }
@@ -3077,13 +2590,10 @@ mod tests {
     fn a_typed_step_inherits_the_jobs_cpus_per_task() {
         let _env = EnvGuard::new();
         std::env::set_var("SPUR_CPUS_PER_TASK", "4");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "--mem-per-cpu", "1G", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "--mem-per-cpu", "1G", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.cpus_per_task, Some(4));
         assert_eq!(resources.memory_per_cpu_mb, Some(1024));
     }
@@ -3093,13 +2603,10 @@ mod tests {
     fn a_typed_gpu_step_inherits_the_jobs_cpus_per_gpu() {
         let _env = EnvGuard::new();
         std::env::set_var("SPUR_CPUS_PER_GPU", "8");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "--gpus", "1", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "--gpus", "1", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.cpus_per_gpu, Some(8));
         assert_eq!(resources.cpus_per_task, None);
     }
@@ -3118,11 +2625,13 @@ mod tests {
             "--container-auth-socket",
             "true",
         ]);
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").unwrap();
+        let spec =
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test").unwrap();
         assert!(spec.container_auth_socket);
 
         let (args, _) = parse_srun(&["srun", "--container-image", "img.sqsh", "true"]);
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").unwrap();
+        let spec =
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test").unwrap();
         assert!(!spec.container_auth_socket);
     }
 
@@ -3142,6 +2651,65 @@ mod tests {
         assert!(!container_spec_from_srun_args(&args).unwrap().auth_socket);
     }
 
+    /// They are not part of the job, so the pinned specs do not show them.
+    #[test]
+    #[serial(env_injection)]
+    fn the_hook_variables_set_their_options() {
+        let env = EnvGuard::new();
+        env.set("SLURM_PROLOG", "/before");
+        env.set("SLURM_EPILOG", "/after");
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("valid variables");
+        assert_eq!(args.prolog.as_deref(), Some("/before"));
+        assert_eq!(args.epilog.as_deref(), Some("/after"));
+    }
+
+    /// Both together reserve the per-node count on every node.
+    #[test]
+    #[serial(env_injection)]
+    fn a_typed_task_count_drops_the_environments_per_node_count() {
+        let env = EnvGuard::new();
+        env.set("SLURM_NTASKS_PER_NODE", "8");
+        let tasks = |options: &[&str]| {
+            let argv = [&["srun"], options, &["true"]].concat();
+            let spec = spec_of(&argv, Submitter::alice()).expect("a valid job");
+            (spec.num_tasks, spec.tasks_per_node)
+        };
+        assert_eq!(tasks(&["-n1"]), (1, 0));
+        assert_eq!(tasks(&["-N2"]), (16, 8));
+        assert_eq!(tasks(&["-n1", "--ntasks-per-node=2"]), (1, 2));
+    }
+
+    /// An image directory of this host with one image in it, and what a node is to be told.
+    fn imported_image(env: &EnvGuard) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("a directory");
+        let stem = spur_net::oci::image_file_stem("docker://busybox:latest");
+        let file = dir.path().join(format!("{stem}.sqsh"));
+        std::fs::write(&file, b"fake squashfs").expect("an image");
+        env.set("SPUR_IMAGE_DIR", dir.path().to_str().expect("UTF-8"));
+        (dir, file.to_str().expect("UTF-8").to_owned())
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn srun_resolves_an_imported_image_for_a_job() {
+        let env = EnvGuard::new();
+        let (_dir, file) = imported_image(&env);
+        let argv = ["srun", "--container-image=busybox", "true"];
+        let spec = spec_of(&argv, Submitter::alice()).expect("a valid job");
+        assert_eq!(spec.container_image, file);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn srun_resolves_an_imported_image_for_a_step() {
+        let env = EnvGuard::new();
+        let (_dir, file) = imported_image(&env);
+        let (args, _) = parse_srun(&["srun", "--container-image=busybox", "true"]);
+        let step = container_spec_from_srun_args(&args).expect("an image was given");
+        assert_eq!(step.image, file);
+    }
+
     /// A step asking for zero GPUs is not a GPU step, so it must not pick up
     /// the job's `--cpus-per-gpu` sizing.
     #[test]
@@ -3154,13 +2722,10 @@ mod tests {
             &["srun", "--gpus", "0", "true"][..],
             &["srun", "--gres", "gpu:0", "true"],
         ] {
-            let matches = SrunArgs::command()
-                .try_get_matches_from(argv)
-                .expect("parse failed");
-            let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-            resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+            let (mut args, mut sources) = parse_srun(argv);
+            resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-            let resources = step_resources_from_cli(&args, &matches)
+            let resources = step_resources_from_cli(&args, &sources)
                 .expect("step resources resolution failed")
                 .expect("gpus=0 is still a typed step");
             assert_eq!(resources.cpus_per_gpu, None, "{argv:?}");
@@ -3176,13 +2741,10 @@ mod tests {
     fn an_untyped_step_inherits_nothing() {
         let _env = EnvGuard::new();
         std::env::set_var("SPUR_CPUS_PER_TASK", "4");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        assert_eq!(step_resources_from_cli(&args, &matches).unwrap(), None);
+        assert_eq!(step_resources_from_cli(&args, &sources).unwrap(), None);
     }
 
     #[test]
@@ -3190,13 +2752,10 @@ mod tests {
     fn a_typed_cpu_form_beats_inheritance() {
         let _env = EnvGuard::new();
         std::env::set_var("SPUR_CPUS_PER_TASK", "4");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "-c", "2", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "-c", "2", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(
             resources.cpus_per_task,
             Some(2),
@@ -3206,12 +2765,12 @@ mod tests {
 
     #[test]
     fn typed_mem_per_cpu_and_mem_per_gpu_are_parsed_to_mb() {
-        let (args, matches) = parse_srun(&["srun", "--mem-per-cpu", "1G", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--mem-per-cpu", "1G", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.memory_per_cpu_mb, Some(1024));
 
-        let (args, matches) = parse_srun(&["srun", "--mem-per-gpu", "2G", "--gpus", "1", "true"]);
-        let resources = step_resources_from_cli(&args, &matches).unwrap().unwrap();
+        let (args, sources) = parse_srun(&["srun", "--mem-per-gpu", "2G", "--gpus", "1", "true"]);
+        let resources = step_resources_from_cli(&args, &sources).unwrap().unwrap();
         assert_eq!(resources.memory_per_gpu_mb, Some(2048));
     }
 
@@ -3223,7 +2782,7 @@ mod tests {
 
     #[test]
     fn step_cpu_conflict_is_refused() {
-        let (args, matches) = parse_srun(&[
+        let (args, sources) = parse_srun(&[
             "srun",
             "-c",
             "2",
@@ -3234,7 +2793,7 @@ mod tests {
             "true",
         ]);
         assert_eq!(
-            step_resources_from_cli(&args, &matches)
+            step_resources_from_cli(&args, &sources)
                 .unwrap_err()
                 .to_string(),
             CPU_CONFLICT
@@ -3243,9 +2802,9 @@ mod tests {
 
     #[test]
     fn step_mem_conflict_is_refused() {
-        let (args, matches) = parse_srun(&["srun", "--mem", "1G", "--mem-per-cpu", "1G", "true"]);
+        let (args, sources) = parse_srun(&["srun", "--mem", "1G", "--mem-per-cpu", "1G", "true"]);
         assert_eq!(
-            step_resources_from_cli(&args, &matches)
+            step_resources_from_cli(&args, &sources)
                 .unwrap_err()
                 .to_string(),
             MEM_CONFLICT
@@ -3263,16 +2822,13 @@ mod tests {
         std::env::set_var("SLURM_MEM_PER_GPU", "1024");
         std::env::set_var("SLURM_CPUS_PER_TASK", "8");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        assert_eq!(args.cpus_per_gpu, Some(4), "env must reach args");
-        assert_eq!(args.mem_per_gpu.as_deref(), Some("1024"));
-        assert_eq!(args.cpus_per_task, Some(8));
-        assert_eq!(step_resources_from_cli(&args, &matches).unwrap(), None);
+        assert_eq!(args.resources.cpus_per_gpu, Some(4), "env must reach args");
+        assert_eq!(args.resources.mem_per_gpu.as_deref(), Some("1024"));
+        assert_eq!(args.resources.cpus_per_task, Some(8));
+        assert_eq!(step_resources_from_cli(&args, &sources).unwrap(), None);
     }
 
     /// A `--pty` step inside an allocation shares the job's resources: typed
@@ -3294,8 +2850,8 @@ mod tests {
                 "bash",
             ],
         ] {
-            let (args, matches) = parse_srun(argv);
-            let warnings = pty_step_unsupported_warnings(&args, &matches);
+            let (args, sources) = parse_srun(argv);
+            let warnings = pty_step_unsupported_warnings(&args, &sources);
             assert!(
                 warnings.iter().any(|w| w.contains(
                     "a --pty step runs with its job's CPUs, memory and devices; \
@@ -3304,7 +2860,7 @@ mod tests {
                 "{argv:?}: {warnings:?}"
             );
             assert!(
-                step_resources_from_cli(&args, &matches).unwrap().is_some(),
+                step_resources_from_cli(&args, &sources).unwrap().is_some(),
                 "{argv:?}"
             );
         }
@@ -3312,9 +2868,9 @@ mod tests {
 
     #[test]
     fn typed_step_flags_are_refused_on_jobid_attach() {
-        let (args, matches) = parse_srun(&["srun", "--jobid", "1", "-c", "4", "bash"]);
+        let (args, sources) = parse_srun(&["srun", "--jobid", "1", "-c", "4", "bash"]);
         assert_eq!(
-            refuse_typed_jobid_attach(&args, &matches)
+            refuse_typed_jobid_attach(&args, &sources)
                 .unwrap_err()
                 .to_string(),
             "srun --jobid attach shares the job's resources; drop -c/--mem*/--cpus-per-gpu/--gpus*/--gres",
@@ -3323,8 +2879,8 @@ mod tests {
 
     #[test]
     fn refuse_typed_jobid_attach_is_silent_without_typed_resources() {
-        let (args, matches) = parse_srun(&["srun", "--jobid", "1", "--overlap", "bash"]);
-        assert!(refuse_typed_jobid_attach(&args, &matches).is_ok());
+        let (args, sources) = parse_srun(&["srun", "--jobid", "1", "--overlap", "bash"]);
+        assert!(refuse_typed_jobid_attach(&args, &sources).is_ok());
     }
 
     /// The typed-resource refusal on `--jobid --overlap` must run before
@@ -3365,16 +2921,14 @@ mod tests {
         let (addr, capture) = crate::mock_controller::spawn().await;
         capture.set_get_job_user("tester");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "--pty", "-c", "4", "--gres", "gpu:1", "bash"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) =
+            parse_srun(&["srun", "--pty", "-c", "4", "--gres", "gpu:1", "bash"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
         args.controller = format!("http://{addr}");
 
         let err = run_as_step(
             &args,
-            &matches,
+            &sources,
             1,
             &HooksConfig::default(),
             "/tmp",
@@ -3456,14 +3010,11 @@ mod tests {
         std::env::set_var("SPUR_MEM_PER_NODE", "16G");
         std::env::set_var("SPUR_GPUS_PER_NODE", "8");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        assert_eq!(args.cpus_per_task, Some(8), "env must reach args");
-        assert_eq!(step_resources_from_cli(&args, &matches).unwrap(), None);
+        assert_eq!(args.resources.cpus_per_task, Some(8), "env must reach args");
+        assert_eq!(step_resources_from_cli(&args, &sources).unwrap(), None);
     }
 
     /// A step inherits both halves of an allocation's CPU sizing at once
@@ -3477,16 +3028,13 @@ mod tests {
         std::env::set_var("SLURM_CPUS_PER_TASK", "2");
         std::env::set_var("SLURM_CPUS_PER_GPU", "4");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
 
-        assert_eq!(args.cpus_per_task, Some(2));
-        assert_eq!(args.cpus_per_gpu, Some(4));
+        assert_eq!(args.resources.cpus_per_task, Some(2));
+        assert_eq!(args.resources.cpus_per_gpu, Some(4));
         assert_eq!(
-            step_resources_from_cli(&args, &matches).unwrap(),
+            step_resources_from_cli(&args, &sources).unwrap(),
             None,
             "neither flag was typed on this step's command line"
         );
@@ -3494,16 +3042,16 @@ mod tests {
 
     #[test]
     fn pty_step_warns_about_mem_or_gpus_instead_of_refusing() {
-        let (args, matches) = parse_srun(&["srun", "--pty", "--mem", "1G", "bash"]);
-        let warnings = pty_step_unsupported_warnings(&args, &matches);
+        let (args, sources) = parse_srun(&["srun", "--pty", "--mem", "1G", "bash"]);
+        let warnings = pty_step_unsupported_warnings(&args, &sources);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("a --pty step runs with its job's CPUs, memory and devices"));
     }
 
     #[test]
     fn pty_step_warns_on_env_scoped_flags() {
-        let (args, matches) = parse_srun(&["srun", "--pty", "--cpu-bind", "cores", "bash"]);
-        let warnings = pty_step_unsupported_warnings(&args, &matches);
+        let (args, sources) = parse_srun(&["srun", "--pty", "--cpu-bind", "cores", "bash"]);
+        let warnings = pty_step_unsupported_warnings(&args, &sources);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("--cpu-bind/--gpu-bind/--label/--mpi"));
     }
@@ -3512,8 +3060,8 @@ mod tests {
     /// own wording rather than a blanket "ignored".
     #[test]
     fn pty_step_warns_that_chdir_does_not_move_the_pty() {
-        let (args, matches) = parse_srun(&["srun", "--pty", "--chdir", "/tmp", "bash"]);
-        let warnings = pty_step_unsupported_warnings(&args, &matches);
+        let (args, sources) = parse_srun(&["srun", "--pty", "--chdir", "/tmp", "bash"]);
+        let warnings = pty_step_unsupported_warnings(&args, &sources);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("--chdir does not move a --pty step"));
         assert!(warnings[0].contains("starts in the job's working directory"));
@@ -3521,8 +3069,8 @@ mod tests {
 
     #[test]
     fn pty_step_warns_when_nodelist_names_several_nodes() {
-        let (args, matches) = parse_srun(&["srun", "--pty", "-w", "n1,n2", "bash"]);
-        let warnings = pty_step_unsupported_warnings(&args, &matches);
+        let (args, sources) = parse_srun(&["srun", "--pty", "-w", "n1,n2", "bash"]);
+        let warnings = pty_step_unsupported_warnings(&args, &sources);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("first entry of --nodelist"));
     }
@@ -3531,13 +3079,13 @@ mod tests {
     /// spaces in output that no behavioral assertion would catch.
     #[test]
     fn warning_text_is_not_mangled_by_line_wrapping() {
-        let (args, matches) = parse_srun(&[
+        let (args, sources) = parse_srun(&[
             "srun", "--pty", "-w", "n1,n2", "-o", "o.txt", "-n", "2", "--chdir", "/tmp", "--label",
             "--input", "in.txt", "bash",
         ]);
         let all: Vec<String> = step_unsupported_warnings(&args)
             .into_iter()
-            .chain(pty_step_unsupported_warnings(&args, &matches))
+            .chain(pty_step_unsupported_warnings(&args, &sources))
             .collect();
         // Every dropped-flag warning, so a lost continuation in any of them is
         // caught here.
@@ -3560,8 +3108,8 @@ mod tests {
 
     #[test]
     fn pty_step_silent_for_plain_interactive_shell() {
-        let (args, matches) = parse_srun(&["srun", "--pty", "bash"]);
-        assert!(pty_step_unsupported_warnings(&args, &matches).is_empty());
+        let (args, sources) = parse_srun(&["srun", "--pty", "bash"]);
+        assert!(pty_step_unsupported_warnings(&args, &sources).is_empty());
     }
 
     #[test]
@@ -3631,8 +3179,8 @@ mod tests {
             "hostname",
         ])
         .expect("parse failed");
-        assert_eq!(args.nodelist.as_deref(), Some("node001,node002"));
-        assert_eq!(args.exclude.as_deref(), Some("node003"));
+        assert_eq!(args.placement.nodelist.as_deref(), Some("node001,node002"));
+        assert_eq!(args.placement.exclude.as_deref(), Some("node003"));
     }
 
     #[test]
@@ -3646,21 +3194,21 @@ mod tests {
             "hostname",
         ])
         .expect("parse failed");
-        assert_eq!(args.nodelist.as_deref(), Some("node001"));
-        assert_eq!(args.exclude.as_deref(), Some("node002"));
+        assert_eq!(args.placement.nodelist.as_deref(), Some("node001"));
+        assert_eq!(args.placement.exclude.as_deref(), Some("node002"));
     }
 
     #[test]
     fn parses_nodefile_short_and_long() {
         let short = SrunArgs::try_parse_from(["srun", "-F", "nodes.txt", "hostname"])
             .expect("parse short nodefile");
-        assert_eq!(short.nodefile.as_deref(), Some("nodes.txt"));
-        assert!(short.nodelist.is_none());
+        assert_eq!(short.placement.nodefile.as_deref(), Some("nodes.txt"));
+        assert!(short.placement.nodelist.is_none());
 
         let long = SrunArgs::try_parse_from(["srun", "--nodefile=other.txt", "hostname"])
             .expect("parse long nodefile");
-        assert_eq!(long.nodefile.as_deref(), Some("other.txt"));
-        assert!(long.nodelist.is_none());
+        assert_eq!(long.placement.nodefile.as_deref(), Some("other.txt"));
+        assert!(long.placement.nodelist.is_none());
     }
 
     #[test]
@@ -3676,8 +3224,8 @@ mod tests {
             "hostname",
         ])
         .expect("parse failed");
-        assert_eq!(args.output.as_deref(), Some("/tmp/out.txt"));
-        assert_eq!(args.error.as_deref(), Some("/tmp/err.txt"));
+        assert_eq!(args.process.output.as_deref(), Some("/tmp/out.txt"));
+        assert_eq!(args.process.error.as_deref(), Some("/tmp/err.txt"));
         assert_eq!(args.input.as_deref(), Some("/tmp/in.txt"));
     }
 
@@ -3694,16 +3242,16 @@ mod tests {
             "hostname",
         ])
         .expect("parse failed");
-        assert_eq!(args.output.as_deref(), Some("job-%j.out"));
-        assert_eq!(args.error.as_deref(), Some("job-%j.err"));
+        assert_eq!(args.process.output.as_deref(), Some("job-%j.out"));
+        assert_eq!(args.process.error.as_deref(), Some("job-%j.err"));
         assert_eq!(args.input.as_deref(), Some("/dev/null"));
     }
 
     #[test]
     fn output_error_input_default_to_none() {
         let args = SrunArgs::try_parse_from(["srun", "hostname"]).expect("parse failed");
-        assert!(args.output.is_none());
-        assert!(args.error.is_none());
+        assert!(args.process.output.is_none());
+        assert!(args.process.error.is_none());
         assert!(args.input.is_none());
     }
 
@@ -3784,8 +3332,14 @@ mod tests {
     fn build_srun_job_spec_records_the_submit_line() {
         let args = SrunArgs::parse_from(["srun", "-w", "node1", "hostname"]);
         let io = resolve_io_paths(&args);
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun -w node1 hostname")
-            .expect("spec");
+        let spec = build_srun_job_spec(
+            &args,
+            Submitter::alice(),
+            &io,
+            "none",
+            "srun -w node1 hostname",
+        )
+        .expect("spec");
         assert_eq!(spec.submit_line, "srun -w node1 hostname");
     }
 
@@ -3794,8 +3348,8 @@ mod tests {
         for argv in [&["srun", "hostname"][..], &["srun", "--pty", "bash"][..]] {
             let args = SrunArgs::parse_from(argv);
             let io = resolve_io_paths(&args);
-            let spec =
-                build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+            let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+                .expect("spec");
             assert!(spec.client_keepalive, "{argv:?} sends keepalives");
         }
     }
@@ -3805,8 +3359,8 @@ mod tests {
         for argv in [&["srun", "hostname"][..], &["srun", "--pty", "bash"][..]] {
             let args = SrunArgs::parse_from(argv);
             let io = resolve_io_paths(&args);
-            let spec =
-                build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+            let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+                .expect("spec");
             assert_eq!(
                 spur_core::launch_kind::LaunchFlags::from(&spec).contradiction(),
                 None,
@@ -3821,7 +3375,7 @@ mod tests {
         let time_limit = |time: &str| {
             let args = SrunArgs::parse_from(["srun", time, "hostname"]);
             let io = resolve_io_paths(&args);
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test")
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
                 .map(|spec| spec.time_limit.map(|limit| limit.seconds))
         };
         for unreadable in ["--time=1 hour", "--time="] {
@@ -3848,12 +3402,12 @@ mod tests {
             stderr: String::new(),
             stdin: String::new(),
         };
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert!(spec.srun_job);
         assert_eq!(spec.num_nodes, 2);
         assert_eq!(spec.num_tasks, 4);
-        assert_eq!(spec.work_dir, "/tmp/work");
+        assert_eq!(spec.work_dir, "/home/alice");
         assert!(spec.script.starts_with("#!/bin/bash\n"));
         assert!(spec.script.contains("hostname"));
     }
@@ -3876,8 +3430,8 @@ mod tests {
             stderr: String::new(),
             stdin: String::new(),
         };
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.script, "#!/bin/bash\nsleep infinity\n");
         assert!(
             spec.container_image.is_empty(),
@@ -3896,8 +3450,14 @@ mod tests {
             stderr: String::new(),
             stdin: String::new(),
         };
-        let spec = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --pty --export=NONE")
-            .expect("spec");
+        let spec = build_srun_job_spec(
+            &args,
+            Submitter::alice(),
+            &io,
+            "none",
+            "srun --pty --export=NONE",
+        )
+        .expect("spec");
         assert!(spec
             .environment
             .keys()
@@ -3910,14 +3470,14 @@ mod tests {
     fn parses_ntasks_per_node() {
         let eq = SrunArgs::try_parse_from(["srun", "--ntasks-per-node=1", "hostname"])
             .expect("parse --ntasks-per-node=N");
-        assert_eq!(eq.ntasks_per_node, Some(1));
+        assert_eq!(eq.resources.ntasks_per_node, Some(1));
 
         let spaced = SrunArgs::try_parse_from(["srun", "--ntasks-per-node", "8", "hostname"])
             .expect("parse --ntasks-per-node N");
-        assert_eq!(spaced.ntasks_per_node, Some(8));
+        assert_eq!(spaced.resources.ntasks_per_node, Some(8));
 
         let absent = SrunArgs::try_parse_from(["srun", "hostname"]).expect("parse");
-        assert!(absent.ntasks_per_node.is_none());
+        assert!(absent.resources.ntasks_per_node.is_none());
     }
 
     #[test]
@@ -3931,7 +3491,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3950,7 +3510,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3962,7 +3522,7 @@ mod tests {
     #[test]
     fn build_srun_job_spec_ntasks_defaults_to_node_count() {
         let args = SrunArgs::try_parse_from(["srun", "-N", "4", "hostname"]).expect("parse");
-        assert_eq!(args.ntasks, None);
+        assert_eq!(args.resources.ntasks, None);
         let io = ResolvedIoPaths {
             stdout: String::new(),
             stderr: String::new(),
@@ -3970,7 +3530,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -3990,7 +3550,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -4003,11 +3563,11 @@ mod tests {
     fn parses_qos_short_and_long() {
         let short =
             SrunArgs::try_parse_from(["srun", "-q", "high", "hostname"]).expect("parse short qos");
-        assert_eq!(short.qos.as_deref(), Some("high"));
+        assert_eq!(short.job.qos.as_deref(), Some("high"));
 
         let long =
             SrunArgs::try_parse_from(["srun", "--qos=normal", "hostname"]).expect("parse long qos");
-        assert_eq!(long.qos.as_deref(), Some("normal"));
+        assert_eq!(long.job.qos.as_deref(), Some("normal"));
     }
 
     #[test]
@@ -4020,7 +3580,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -4039,7 +3599,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -4058,7 +3618,7 @@ mod tests {
         };
         let spec = build_srun_job_spec(
             &args,
-            "/tmp/work",
+            Submitter::alice(),
             &io,
             spur_core::mpi::MPI_NONE,
             "srun --test",
@@ -4071,12 +3631,11 @@ mod tests {
     /// conflict rule — the pipeline `run_standalone_srun` runs before
     /// `build_srun_job_spec`.
     fn resolve_standalone(argv: &[&str]) -> SrunArgs {
-        let matches = SrunArgs::command()
-            .try_get_matches_from(argv)
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
-        resolve_job_option_conflicts(&matches, &mut args).expect("conflict resolution failed");
+        let (mut args, mut sources) = parse_srun(argv);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
+        args.resources
+            .settle_conflicts(&sources, &SRUN)
+            .expect("conflict resolution failed");
         args
     }
 
@@ -4084,8 +3643,8 @@ mod tests {
     fn build_srun_job_spec_cpus_per_task_absent_is_zero() {
         let args = resolve_standalone(&["srun", "hostname"]);
         let io = resolve_io_paths(&args);
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.cpus_per_task, 0);
     }
 
@@ -4093,8 +3652,8 @@ mod tests {
     fn build_srun_job_spec_mem_per_cpu_sets_mb() {
         let args = resolve_standalone(&["srun", "--mem-per-cpu=2G", "hostname"]);
         let io = resolve_io_paths(&args);
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.memory_per_cpu_mb, 2048);
     }
 
@@ -4108,8 +3667,8 @@ mod tests {
             "hostname",
         ]);
         let io = resolve_io_paths(&args);
-        let spec =
-            build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").expect("spec");
+        let spec = build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test")
+            .expect("spec");
         assert_eq!(spec.cpus_per_gpu, Some(4));
         assert_eq!(spec.memory_per_gpu_mb, 1024);
     }
@@ -4118,7 +3677,8 @@ mod tests {
     fn cpus_per_gpu_without_gpus_is_rejected() {
         let args = resolve_standalone(&["srun", "--cpus-per-gpu=4", "hostname"]);
         let io = resolve_io_paths(&args);
-        let err = build_srun_job_spec(&args, "/tmp/work", &io, "none", "srun --test").unwrap_err();
+        let err =
+            build_srun_job_spec(&args, Submitter::alice(), &io, "none", "srun --test").unwrap_err();
         assert_eq!(err.to_string(), "--cpus-per-gpu requires a GPU request");
     }
 
@@ -4135,11 +3695,8 @@ mod tests {
     fn env_cpus_per_gpu_zero_is_rejected() {
         let _env = EnvGuard::new();
         std::env::set_var("SLURM_CPUS_PER_GPU", "0");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "--gpus=1", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        let err = resolve_srun_env(&matches, &mut args).unwrap_err();
+        let (mut args, mut sources) = parse_srun(&["srun", "--gpus=1", "hostname"]);
+        let err = resolve_srun_env(&mut sources, &mut args).unwrap_err();
         assert!(err.to_string().contains("SLURM_CPUS_PER_GPU"), "got: {err}");
     }
 
@@ -4150,13 +3707,13 @@ mod tests {
         std::env::set_var("SLURM_CPUS_PER_TASK", "2");
         std::env::set_var("SLURM_CPUS_PER_GPU", "4");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
-        let err = resolve_job_option_conflicts(&matches, &mut args).unwrap_err();
-        assert!(err.to_string().contains(CPU_ENV_CONFLICT), "got: {err}");
+        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
+        let err = args
+            .resources
+            .settle_conflicts(&sources, &SRUN)
+            .unwrap_err();
+        assert!(err.to_string().contains(SRUN.cpu_conflict), "got: {err}");
     }
 
     /// No flag was typed, so the message must name the env vars the user
@@ -4168,13 +3725,13 @@ mod tests {
         std::env::set_var("SLURM_MEM_PER_CPU", "1G");
         std::env::set_var("SLURM_MEM_PER_GPU", "2G");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
-        let err = resolve_job_option_conflicts(&matches, &mut args).unwrap_err();
-        assert!(err.to_string().contains(MEM_ENV_CONFLICT), "got: {err}");
+        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
+        let err = args
+            .resources
+            .settle_conflicts(&sources, &SRUN)
+            .unwrap_err();
+        assert!(err.to_string().contains(SRUN.mem_conflict), "got: {err}");
     }
 
     #[test]
@@ -4184,8 +3741,8 @@ mod tests {
         std::env::set_var("SLURM_CPUS_PER_GPU", "4");
 
         let args = resolve_standalone(&["srun", "-c", "2", "hostname"]);
-        assert_eq!(args.cpus_per_task, Some(2));
-        assert_eq!(args.cpus_per_gpu, None);
+        assert_eq!(args.resources.cpus_per_task, Some(2));
+        assert_eq!(args.resources.cpus_per_gpu, None);
     }
 
     #[test]
@@ -4228,13 +3785,10 @@ mod tests {
     use crate::env_defaults::EnvGuard;
     use serial_test::serial;
 
-    /// Run the real matches-parse + env-resolve pipeline used by `main_with_args`.
+    /// Run the real parse and env-resolve pipeline used by `main_with_args`.
     fn resolve_from(cli: &[&str]) -> SrunArgs {
-        let matches = SrunArgs::command()
-            .try_get_matches_from(cli)
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("resolve failed");
+        let (mut args, mut sources) = parse_srun(cli);
+        resolve_srun_env(&mut sources, &mut args).expect("resolve failed");
         args
     }
 
@@ -4242,7 +3796,7 @@ mod tests {
     #[serial(env_injection)]
     fn switches_take_each_field_from_the_command_line_then_env() {
         let env = EnvGuard::new();
-        let switches = |cli: &[&str]| resolve_from(cli).switches;
+        let switches = |cli: &[&str]| resolve_from(cli).placement.switches;
         env.set("SLURM_WAIT4SWITCH", "1:00");
         assert_eq!(switches(&["srun", "true"]), None, "a wait needs a count");
         assert_eq!(
@@ -4266,7 +3820,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_PARTITION", "gpu");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.partition.as_deref(), Some("gpu"));
+        assert_eq!(args.job.partition.as_deref(), Some("gpu"));
     }
 
     #[test]
@@ -4275,7 +3829,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_PARTITION", "gpu");
         let args = resolve_from(&["srun", "--partition=cpu", "hostname"]);
-        assert_eq!(args.partition.as_deref(), Some("cpu"));
+        assert_eq!(args.job.partition.as_deref(), Some("cpu"));
     }
 
     #[test]
@@ -4283,7 +3837,7 @@ mod tests {
     fn export_env_default_applied() {
         let env = EnvGuard::new();
         env.set("SLURM_EXPORT_ENV", "NONE");
-        assert_eq!(resolve_from(&["srun", "hostname"]).export, "NONE");
+        assert_eq!(resolve_from(&["srun", "hostname"]).process.export, "NONE");
     }
 
     #[test]
@@ -4292,7 +3846,9 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_EXPORT_ENV", "NONE");
         assert_eq!(
-            resolve_from(&["srun", "--export=ALL", "hostname"]).export,
+            resolve_from(&["srun", "--export=ALL", "hostname"])
+                .process
+                .export,
             "ALL"
         );
     }
@@ -4303,7 +3859,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SPUR_EXPORT_ENV", "ALL");
         env.set("SLURM_EXPORT_ENV", "NONE");
-        assert_eq!(resolve_from(&["srun", "hostname"]).export, "ALL");
+        assert_eq!(resolve_from(&["srun", "hostname"]).process.export, "ALL");
     }
 
     #[test]
@@ -4312,7 +3868,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SRUN_EXPORT_ENV", "NONE");
         env.set("SLURM_EXPORT_ENV", "ALL");
-        assert_eq!(resolve_from(&["srun", "hostname"]).export, "NONE");
+        assert_eq!(resolve_from(&["srun", "hostname"]).process.export, "NONE");
     }
 
     #[test]
@@ -4321,7 +3877,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SPUR_EXPORT_ENV", "ALL");
         env.set("SRUN_EXPORT_ENV", "NONE");
-        assert_eq!(resolve_from(&["srun", "hostname"]).export, "ALL");
+        assert_eq!(resolve_from(&["srun", "hostname"]).process.export, "ALL");
     }
 
     fn dispatch_source() -> HashMap<String, String> {
@@ -4381,7 +3937,7 @@ mod tests {
         let argv = ["sbatch", "--export=NONE", "--wrap", "hostname"].map(String::from);
         let sbatch_args = crate::sbatch::resolve_sbatch_args(&[], &argv).expect("args");
         let line = crate::submitline::render(&argv);
-        let spec = crate::sbatch::build_sbatch_job_spec(sbatch_args, None, &line).expect("spec");
+        let spec = crate::sbatch::build_sbatch_job_spec(sbatch_args, &line).expect("spec");
         assert_eq!(
             spec.environment.get("SLURM_EXPORT_ENV").map(String::as_str),
             Some("NONE")
@@ -4391,7 +3947,7 @@ mod tests {
             env.set(k, v);
         }
         let step_args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(step_args.export, "NONE");
+        assert_eq!(step_args.process.export, "NONE");
 
         let mut shell_env = spec.environment.clone();
         shell_env.insert("MYVAR".into(), "v".into());
@@ -4409,7 +3965,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SPUR_PARTITION", "spur-part");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.partition.as_deref(), Some("spur-part"));
+        assert_eq!(args.job.partition.as_deref(), Some("spur-part"));
     }
 
     #[test]
@@ -4419,7 +3975,7 @@ mod tests {
         env.set("SPUR_PARTITION", "from-spur");
         env.set("SLURM_PARTITION", "from-slurm");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.partition.as_deref(), Some("from-spur"));
+        assert_eq!(args.job.partition.as_deref(), Some("from-spur"));
     }
 
     #[test]
@@ -4428,13 +3984,14 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_QOS", "high");
         assert_eq!(
-            resolve_from(&["srun", "hostname"]).qos.as_deref(),
+            resolve_from(&["srun", "hostname"]).job.qos.as_deref(),
             Some("high")
         );
 
         // CLI wins over env.
         assert_eq!(
             resolve_from(&["srun", "--qos=low", "hostname"])
+                .job
                 .qos
                 .as_deref(),
             Some("low")
@@ -4448,7 +4005,7 @@ mod tests {
         env.set("SPUR_QOS", "from-spur");
         env.set("SLURM_QOS", "from-slurm");
         assert_eq!(
-            resolve_from(&["srun", "hostname"]).qos.as_deref(),
+            resolve_from(&["srun", "hostname"]).job.qos.as_deref(),
             Some("from-spur")
         );
     }
@@ -4461,18 +4018,18 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_JOB_QOS", "alloc-qos");
         assert_eq!(
-            resolve_from(&["srun", "hostname"]).qos.as_deref(),
+            resolve_from(&["srun", "hostname"]).job.qos.as_deref(),
             Some("alloc-qos")
         );
 
         env.set("SLURM_QOS", "input-qos");
         assert_eq!(
-            resolve_from(&["srun", "hostname"]).qos.as_deref(),
+            resolve_from(&["srun", "hostname"]).job.qos.as_deref(),
             Some("input-qos")
         );
 
         let overridden = resolve_from(&["srun", "-q", "cli-qos", "hostname"]);
-        assert_eq!(overridden.qos.as_deref(), Some("cli-qos"));
+        assert_eq!(overridden.job.qos.as_deref(), Some("cli-qos"));
     }
 
     #[test]
@@ -4480,11 +4037,11 @@ mod tests {
     fn nodes_alias_fallback_and_precedence() {
         let env = EnvGuard::new();
         env.set("SLURM_JOB_NUM_NODES", "3");
-        assert_eq!(resolve_from(&["srun", "hostname"]).nodes, 3);
+        assert_eq!(resolve_from(&["srun", "hostname"]).resources.nodes, 3);
 
         // SLURM_NNODES is listed before SLURM_JOB_NUM_NODES, so it wins.
         env.set("SLURM_NNODES", "5");
-        assert_eq!(resolve_from(&["srun", "hostname"]).nodes, 5);
+        assert_eq!(resolve_from(&["srun", "hostname"]).resources.nodes, 5);
     }
 
     #[test]
@@ -4492,7 +4049,10 @@ mod tests {
     fn ntasks_nprocs_fallback() {
         let env = EnvGuard::new();
         env.set("SLURM_NPROCS", "7");
-        assert_eq!(resolve_from(&["srun", "hostname"]).ntasks, Some(7));
+        assert_eq!(
+            resolve_from(&["srun", "hostname"]).resources.ntasks,
+            Some(7)
+        );
     }
 
     #[test]
@@ -4500,7 +4060,7 @@ mod tests {
     fn numeric_env_parsed() {
         let env = EnvGuard::new();
         env.set("SLURM_NNODES", "4");
-        assert_eq!(resolve_from(&["srun", "hostname"]).nodes, 4);
+        assert_eq!(resolve_from(&["srun", "hostname"]).resources.nodes, 4);
     }
 
     #[test]
@@ -4508,7 +4068,10 @@ mod tests {
     fn numeric_env_trims_whitespace() {
         let env = EnvGuard::new();
         env.set("SLURM_NTASKS", " 4 ");
-        assert_eq!(resolve_from(&["srun", "hostname"]).ntasks, Some(4));
+        assert_eq!(
+            resolve_from(&["srun", "hostname"]).resources.ntasks,
+            Some(4)
+        );
     }
 
     #[test]
@@ -4516,11 +4079,8 @@ mod tests {
     fn invalid_numeric_env_errors() {
         let env = EnvGuard::new();
         env.set("SLURM_NNODES", "abc");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        assert!(resolve_srun_env(&matches, &mut args).is_err());
+        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
+        assert!(resolve_srun_env(&mut sources, &mut args).is_err());
     }
 
     #[test]
@@ -4532,10 +4092,10 @@ mod tests {
         env.set("SRUN_INPUT", "/dev/null");
         env.set("SRUN_CONTAINER", "img.sqsh");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.output.as_deref(), Some("out-%j.log"));
-        assert_eq!(args.error.as_deref(), Some("err-%j.log"));
+        assert_eq!(args.process.output.as_deref(), Some("out-%j.log"));
+        assert_eq!(args.process.error.as_deref(), Some("err-%j.log"));
         assert_eq!(args.input.as_deref(), Some("/dev/null"));
-        assert_eq!(args.container_image.as_deref(), Some("img.sqsh"));
+        assert_eq!(args.container.container_image.as_deref(), Some("img.sqsh"));
     }
 
     #[test]
@@ -4562,7 +4122,7 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_GRES", "gpu:1,fpga:2");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.gres, vec!["gpu:1", "fpga:2"]);
+        assert_eq!(args.resources.gres, vec!["gpu:1", "fpga:2"]);
     }
 
     #[test]
@@ -4571,21 +4131,21 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_GRES", "gpu:1, fpga:2 ,");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.gres, vec!["gpu:1", "fpga:2"]);
+        assert_eq!(args.resources.gres, vec!["gpu:1", "fpga:2"]);
     }
 
     #[test]
     fn cli_gres_comma_list_splits_into_multiple() {
         let args = SrunArgs::try_parse_from(["srun", "--gres=gpu:1,fpga:2", "hostname"])
             .expect("parse failed");
-        assert_eq!(args.gres, vec!["gpu:1", "fpga:2"]);
+        assert_eq!(args.resources.gres, vec!["gpu:1", "fpga:2"]);
     }
 
     #[test]
     fn cli_repeated_gres_last_wins() {
         let args = SrunArgs::try_parse_from(["srun", "--gres=gpu:1", "--gres=fpga:2", "hostname"])
             .expect("parse failed");
-        assert_eq!(args.gres, vec!["fpga:2"]);
+        assert_eq!(args.resources.gres, vec!["fpga:2"]);
     }
 
     #[test]
@@ -4593,12 +4153,12 @@ mod tests {
     fn defaults_unchanged_without_env() {
         let _env = EnvGuard::new();
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.nodes, 1);
-        assert_eq!(args.ntasks, None);
-        assert_eq!(args.cpus_per_task, None);
-        assert!(args.partition.is_none());
+        assert_eq!(args.resources.nodes, 1);
+        assert_eq!(args.resources.ntasks, None);
+        assert_eq!(args.resources.cpus_per_task, None);
+        assert!(args.job.partition.is_none());
         assert!(args.mpi.is_none());
-        assert!(!args.exclusive);
+        assert!(!args.resources.exclusive);
         assert!(!args.label);
     }
 
@@ -4615,13 +4175,13 @@ mod tests {
         env.set("SLURM_CPUS_PER_TASK", "2");
         env.set("SLURM_JOB_NUM_NODES", "3");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.ntasks, Some(4));
-        assert_eq!(args.cpus_per_task, Some(2));
-        assert_eq!(args.nodes, 3);
+        assert_eq!(args.resources.ntasks, Some(4));
+        assert_eq!(args.resources.cpus_per_task, Some(2));
+        assert_eq!(args.resources.nodes, 3);
 
         // An explicit CLI value still wins over the inherited allocation env.
         let overridden = resolve_from(&["srun", "-n", "1", "hostname"]);
-        assert_eq!(overridden.ntasks, Some(1));
+        assert_eq!(overridden.resources.ntasks, Some(1));
     }
 
     #[test]
@@ -4632,10 +4192,14 @@ mod tests {
         env.set("SLURM_JOB_NUM_NODES", "4");
 
         let args = resolve_from(&["srun", "-N", "1", "hostname"]);
-        assert_eq!(args.nodes, 1);
-        assert_eq!(args.ntasks, Some(4));
+        assert_eq!(args.resources.nodes, 1);
+        assert_eq!(args.resources.ntasks, Some(4));
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.resources.ntasks_per_node,
+                args.resources.nodes
+            ),
             4
         );
     }
@@ -4648,8 +4212,11 @@ mod tests {
         let env = EnvGuard::new();
         env.set("SLURM_NNODES", "3");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.ntasks, None);
-        assert_eq!(effective_ntasks(args.ntasks, None, args.nodes), 3);
+        assert_eq!(args.resources.ntasks, None);
+        assert_eq!(
+            effective_ntasks(args.resources.ntasks, None, args.resources.nodes),
+            3
+        );
     }
 
     #[test]
@@ -4657,11 +4224,8 @@ mod tests {
     fn invalid_ntasks_env_errors() {
         let env = EnvGuard::new();
         env.set("SLURM_NTASKS", "abc");
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        assert!(resolve_srun_env(&matches, &mut args).is_err());
+        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
+        assert!(resolve_srun_env(&mut sources, &mut args).is_err());
     }
 
     /// `--ntasks-per-node` sizes the job when `-n` is absent:
@@ -4671,23 +4235,35 @@ mod tests {
     fn ntasks_per_node_scales_task_count() {
         let _env = EnvGuard::new();
         let args = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=1", "hostname"]);
-        assert_eq!(args.ntasks, None);
-        assert_eq!(args.ntasks_per_node, Some(1));
+        assert_eq!(args.resources.ntasks, None);
+        assert_eq!(args.resources.ntasks_per_node, Some(1));
         assert_eq!(
-            effective_ntasks(args.ntasks, args.ntasks_per_node, args.nodes),
+            effective_ntasks(
+                args.resources.ntasks,
+                args.resources.ntasks_per_node,
+                args.resources.nodes
+            ),
             4
         );
 
         let multi = resolve_from(&["srun", "-N", "2", "--ntasks-per-node=8", "hostname"]);
         assert_eq!(
-            effective_ntasks(multi.ntasks, multi.ntasks_per_node, multi.nodes),
+            effective_ntasks(
+                multi.resources.ntasks,
+                multi.resources.ntasks_per_node,
+                multi.resources.nodes
+            ),
             16
         );
 
         // Zero per-node is treated as unset, so the count falls back to nodes.
         let zero = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=0", "hostname"]);
         assert_eq!(
-            effective_ntasks(zero.ntasks, zero.ntasks_per_node, zero.nodes),
+            effective_ntasks(
+                zero.resources.ntasks,
+                zero.resources.ntasks_per_node,
+                zero.resources.nodes
+            ),
             4
         );
     }
@@ -4706,7 +4282,11 @@ mod tests {
             "hostname",
         ]);
         assert_eq!(
-            effective_ntasks(cli.ntasks, cli.ntasks_per_node, cli.nodes),
+            effective_ntasks(
+                cli.resources.ntasks,
+                cli.resources.ntasks_per_node,
+                cli.resources.nodes
+            ),
             3
         );
 
@@ -4715,7 +4295,11 @@ mod tests {
         env.set("SLURM_NTASKS", "5");
         let inherited = resolve_from(&["srun", "-N", "4", "--ntasks-per-node=8", "hostname"]);
         assert_eq!(
-            effective_ntasks(inherited.ntasks, inherited.ntasks_per_node, inherited.nodes),
+            effective_ntasks(
+                inherited.resources.ntasks,
+                inherited.resources.ntasks_per_node,
+                inherited.resources.nodes
+            ),
             5
         );
     }
@@ -4730,17 +4314,17 @@ mod tests {
         env.set("SLURM_JOB_PARTITION", "alloc-part");
         env.set("SLURM_JOB_ACCOUNT", "alloc-acct");
         let args = resolve_from(&["srun", "hostname"]);
-        assert_eq!(args.partition.as_deref(), Some("alloc-part"));
-        assert_eq!(args.account.as_deref(), Some("alloc-acct"));
+        assert_eq!(args.job.partition.as_deref(), Some("alloc-part"));
+        assert_eq!(args.job.account.as_deref(), Some("alloc-acct"));
 
         // The direct input var takes precedence over the allocation twin.
         env.set("SLURM_PARTITION", "input-part");
         let direct = resolve_from(&["srun", "hostname"]);
-        assert_eq!(direct.partition.as_deref(), Some("input-part"));
+        assert_eq!(direct.job.partition.as_deref(), Some("input-part"));
 
         // An explicit CLI value still wins over both.
         let overridden = resolve_from(&["srun", "-p", "cli-part", "hostname"]);
-        assert_eq!(overridden.partition.as_deref(), Some("cli-part"));
+        assert_eq!(overridden.job.partition.as_deref(), Some("cli-part"));
     }
 
     fn empty_io() -> ResolvedIoPaths {
@@ -4755,16 +4339,13 @@ mod tests {
         client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
         cli: &[&str],
     ) -> Result<StepDispatchResult> {
-        let matches = SrunArgs::command()
-            .try_get_matches_from(cli)
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("parse failed");
-        resolve_srun_env(&matches, &mut args).expect("resolve failed");
+        let (mut args, mut sources) = parse_srun(cli);
+        resolve_srun_env(&mut sources, &mut args).expect("resolve failed");
         let io = empty_io();
         let params = StepDispatchParams {
             args: &args,
-            explicit_num_nodes: was_cli_set(&matches, "nodes").then_some(args.nodes),
-            requested_nodelist: args.nodelist.as_deref(),
+            explicit_num_nodes: sources.is_cli("nodes").then_some(args.resources.nodes),
+            requested_nodelist: args.placement.nodelist.as_deref(),
             work_dir: "/tmp",
             io: &io,
             mpi: spur_core::mpi::MPI_NONE,
@@ -4784,16 +4365,13 @@ mod tests {
         let (addr, capture) = crate::mock_controller::spawn().await;
         capture.set_get_job_user("tester");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "--mem-per-gpu", "1G", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "--mem-per-gpu", "1G", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
         args.controller = format!("http://{addr}");
 
         let err = run_as_step(
             &args,
-            &matches,
+            &sources,
             1,
             &HooksConfig::default(),
             "/tmp",
@@ -4816,16 +4394,13 @@ mod tests {
         let (addr, capture) = crate::mock_controller::spawn().await;
         capture.set_get_job_user("tester");
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "-N", "2", "--gpus", "3", "true"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("from_arg_matches failed");
-        resolve_srun_env(&matches, &mut args).expect("env resolution failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "-N", "2", "--gpus", "3", "true"]);
+        resolve_srun_env(&mut sources, &mut args).expect("env resolution failed");
         args.controller = format!("http://{addr}");
 
         let err = run_as_step(
             &args,
-            &matches,
+            &sources,
             1,
             &HooksConfig::default(),
             "/tmp",
@@ -5491,16 +5066,13 @@ mod tests {
         let gate = capture.gate_next_complete_job_step();
         let mut client = crate::mock_controller::client(addr).await;
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("parse failed");
-        resolve_srun_env(&matches, &mut args).expect("resolve failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
+        resolve_srun_env(&mut sources, &mut args).expect("resolve failed");
         let io = empty_io();
         let params = StepDispatchParams {
             args: &args,
-            explicit_num_nodes: was_cli_set(&matches, "nodes").then_some(args.nodes),
-            requested_nodelist: args.nodelist.as_deref(),
+            explicit_num_nodes: sources.is_cli("nodes").then_some(args.resources.nodes),
+            requested_nodelist: args.placement.nodelist.as_deref(),
             work_dir: "/tmp",
             io: &io,
             mpi: spur_core::mpi::MPI_NONE,
@@ -5539,16 +5111,13 @@ mod tests {
         let gate = capture.gate_next_run_step();
         let mut client = crate::mock_controller::client(addr).await;
 
-        let matches = SrunArgs::command()
-            .try_get_matches_from(["srun", "hostname"])
-            .expect("parse failed");
-        let mut args = SrunArgs::from_arg_matches(&matches).expect("parse failed");
-        resolve_srun_env(&matches, &mut args).expect("resolve failed");
+        let (mut args, mut sources) = parse_srun(&["srun", "hostname"]);
+        resolve_srun_env(&mut sources, &mut args).expect("resolve failed");
         let io = empty_io();
         let params = StepDispatchParams {
             args: &args,
-            explicit_num_nodes: was_cli_set(&matches, "nodes").then_some(args.nodes),
-            requested_nodelist: args.nodelist.as_deref(),
+            explicit_num_nodes: sources.is_cli("nodes").then_some(args.resources.nodes),
+            requested_nodelist: args.placement.nodelist.as_deref(),
             work_dir: "/tmp",
             io: &io,
             mpi: spur_core::mpi::MPI_NONE,
@@ -5797,7 +5366,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial(env_injection)]
     async fn jobid_without_overlap_is_rejected() {
+        let _env = EnvGuard::new();
         let result = main_with_args(vec![
             "srun".into(),
             "--jobid".into(),
@@ -5811,6 +5382,17 @@ mod tests {
             msg.contains("--overlap"),
             "expected --overlap requirement, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    #[serial(env_injection)]
+    async fn overlap_from_the_environment_attaches_to_a_job() {
+        let env = EnvGuard::new();
+        env.set("SLURM_OVERLAP", "1");
+        let nobody_listens = "--controller=http://127.0.0.1:1";
+        let argv = ["srun", nobody_listens, "--jobid=42", "hostname"].map(String::from);
+        let err = main_with_args(argv.to_vec()).await.unwrap_err().to_string();
+        assert!(err.contains("cannot connect to controller"), "got: {err}");
     }
 
     #[tokio::test]
@@ -5965,7 +5547,7 @@ mod tests {
         assert_eq!(args.jobid, Some(42));
         assert!(args.external_launcher);
         assert!(args.no_kill);
-        assert_eq!(args.nodes, 2);
+        assert_eq!(args.resources.nodes, 2);
         assert_eq!(step_dispatch_kind(&args), StepDispatchKind::Buffered);
     }
 

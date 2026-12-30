@@ -225,12 +225,12 @@ class TestSuspendAccounting:
         try:
             out_path = f"{cluster.remote_dir}/sr-tl.out"
             job_id = _submit_sleep(
-                cluster, "sr-tl", out_path=out_path, extra=["-t", "0:00:20"]
+                cluster, "sr-tl", out_path=out_path, extra=["-t", "1"]
             )
             time.sleep(5)
             cluster.scontrol("suspend", str(job_id))
             assert _wait_state(cluster, job_id, "S")
-            time.sleep(30)  # well past the 20s limit
+            time.sleep(75)  # well past the one-minute limit
             state = job_state(cluster.squeue_all(), job_id)
             assert state == "S", (
                 f"suspended job should survive its time limit, got {state}"

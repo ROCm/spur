@@ -18,7 +18,10 @@ The following work without modification:
   the same way. ``#PBS`` directives are also converted on a best-effort basis.
 - **Environment variables** — Spur sets a ``SLURM_*`` twin for every ``SPUR_*``
   variable it injects into a job, so Slurm-aware software (MPI launchers, training
-  frameworks) sees the ``SLURM_*`` names it expects.
+  frameworks) sees the ``SLURM_*`` names it expects. The ``SBATCH_*``,
+  ``SALLOC_*``, ``SLURM_*`` and ``SRUN_*`` variables that set options are read
+  too, for the options Spur has. :ref:`submit-input-variables` lists them and
+  where they differ.
 - **REST API and C FFI** — the REST surface and the FFI library remain
   Slurm-compatible. The library connects to the controller the CLI would use, or
   to ``SLURM_CONTROLLER_ADDR`` if that is set, with the CLI's credential if the
@@ -97,6 +100,8 @@ noted as "accepted for compatibility" parse without error but have no effect yet
      - Inverted default. Slurm runs its daemons on the specialized cores unless ``SlurmdOffSpec`` is set; Spur keeps ``spurd`` off them by default (``daemons_off_spec = true``).
    * - ``DefCpuPerGPU``
      - Resolved once, when the job is submitted: the job's ``--cpus-per-gpu``, else the partition's ``def_cpu_per_gpu`` (only if every partition the job lists agrees), else ``[scheduler] def_cpu_per_gpu``. Slurm resolves it per partition at scheduling time; a later partition change does not re-resolve a submitted job here.
+   * - ``--time-min``
+     - ``sbatch``, ``salloc`` and ``srun`` accept it and record it, but Spur never lowers a job's ``--time`` to start it sooner. A submission that uses it prints a warning. As in Slurm, one longer than ``--time`` is refused.
    * - ``--cpus-per-gpu`` with ``-c``
      - Resolved client-side by *source*, as in Slurm (``sbatch``, ``salloc``, ``srun``): a command-line flag or ``#SBATCH`` directive is explicit, an input environment variable is env; two explicit values or two env values are rejected ("--cpus-per-gpu cannot be combined with --cpus-per-task (-c)"), one explicit and one env silently drops the env one. The controller still rejects both reaching it, as a backstop for non-CLI clients (for example the REST API) that send both. ``--cpus-per-gpu`` or ``--mem-per-gpu`` without a GPU request is rejected too. ``--mem``, ``--mem-per-cpu`` and ``--mem-per-gpu`` are mutually exclusive by the same source rule ("--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive").
    * - Memory enforcement with no ``--mem``

@@ -259,7 +259,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
         .await
         .context("failed to connect to spurctld")?;
     let mut client = spur_proto::controller_client(channel);
-    crate::resource_opts::require_k8s_job_capability(&mut client, plan.k8s_only).await?;
+    crate::capability::require_k8s_job_capability(&mut client, plan.k8s_only).await?;
 
     let response = client
         .get_jobs(GetJobsRequest {

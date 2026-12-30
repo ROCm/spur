@@ -13,7 +13,7 @@ use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::script_placement::ScriptPlacement;
 
 /// Marks a license in `JobSpec::gres`. A client may name licenses in a field of their own instead.
-const LICENSE_GRES_PREFIX: &str = "license:";
+pub const LICENSE_GRES_PREFIX: &str = "license:";
 
 /// Client-asserted, replicated in every Raft entry, and printed to a terminal,
 /// so it is bounded in bytes and stripped of terminal-controlling characters.
@@ -245,6 +245,10 @@ impl JobSpec {
         // A stored job has both only because this controller filled in what `-c` defaults to.
         if self.cpus_per_gpu.is_some() {
             wire.cpus_per_task = 0;
+        }
+        // A default limit can be below the minimum, which the peer would refuse.
+        if let (Some(minimum), Some(limit)) = (self.time_min, self.time_limit) {
+            wire.time_min = Some(duration_to_wire(minimum.min(limit)));
         }
         wire
     }
@@ -745,6 +749,26 @@ mod tests {
         };
         assert_eq!(job(1, Some(8)).to_peer_wire().cpus_per_task, 0);
         assert_eq!(job(4, None).to_peer_wire().cpus_per_task, 4);
+    }
+
+    #[test]
+    fn a_peer_gets_no_minimum_above_the_limit() {
+        let sent = |minimum: i64, limit: Option<i64>| {
+            let job = JobSpec {
+                time_min: Some(chrono::Duration::minutes(minimum)),
+                time_limit: limit.map(chrono::Duration::minutes),
+                ..Default::default()
+            };
+            let wire = job.to_peer_wire();
+            wire.time_min.map(|minimum| minimum.seconds / 60)
+        };
+        assert_eq!(
+            sent(120, Some(60)),
+            Some(60),
+            "the partition's default limit"
+        );
+        assert_eq!(sent(30, Some(60)), Some(30));
+        assert_eq!(sent(120, None), Some(120));
     }
 
     /// REST encodes a request before the controller decodes it, and a `job_submit` hook sees the

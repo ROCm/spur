@@ -20,14 +20,26 @@ Kind-dependent decisions follow the launch-kind rule in
   `SPUR_CONTROLLER_ADDR`, so subcommands only see the config-file address
   through clap's `env` attribute. Priority: `--controller` > env >
   `[controller] hosts` > localhost default.
+- An option that sbatch, salloc and srun share is defined once, in a group of `job_opts.rs`,
+  and so is what it says about the job (the group's `apply`); only `--controller` is apart.
+  A command that needs another default or help text changes it with `mut_arg`.
+- `testdata/*.flags` pins every option of the three and what a repeat does,
+  `testdata/*.specs` the job they send for a range of command lines, and `testdata/*.env`
+  what each of their variables changes about it. A change to any needs the `bless` command that
+  the failing test prints; a new option also needs a command line in `spec_inventory.rs`, and
+  its variables a value in `sample` there. Those command lines also check `merge_directives`,
+  which lists sbatch's options by hand.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
-- `resource_opts.rs` implements Slurm's option-source rule for
-  `--cpus-per-gpu` vs `-c` and the `--mem*` forms: two explicit sources (or two
-  env sources) is an error, explicit beats env silently. Per-GPU options
+- `ResourceOpts::settle_conflicts` applies Slurm's option-source rule
+  (`opt_source::surviving`) to `--cpus-per-gpu` vs `-c` and to the `--mem*` forms: two
+  explicit sources (or two env sources) is an error, explicit beats env silently. Per-GPU options
   without a GPU request are rejected client-side.
-- Env-backed flags must go through the `env_defaults.rs` `apply_*` helpers so
-  `was_cli_set()` keeps CLI values winning.
+- `opt_source::Sources` records where each option of sbatch, salloc and srun came from. Set
+  one from the environment only through the `env_defaults.rs` `apply_*` helpers, or from a
+  directive after `Sources::offer`, so that a stronger source keeps it and the conflict
+  rule above sees the right one. `--switches` is resolved apart (`switches::resolve`),
+  because its count and its wait can come from different sources.
 - The `--k8s*` flags (`k8s_job_opts.rs`, shared by sbatch and salloc) are validated once by
   `K8sJobArgs::resolve` before any RPC, and `K8sJobArgs::spec` fails rather than submit
   unresolved flags as an ordinary job. A controller that predates cluster jobs would run
@@ -48,7 +60,7 @@ Kind-dependent decisions follow the launch-kind rule in
   chosen after the fetch (`QueryPlan::fields_for`) from formats parsed before it, so format
   errors still surface before any network I/O. The cluster specs are non-letter chars (every
   letter is a Slurm specifier), so `-S` rejects them. `--k8s` calls
-  `resource_opts::require_k8s_job_capability` before `get_jobs`: an old controller drops
+  `capability::require_k8s_job_capability` before `get_jobs`: an old controller drops
   `k8s_only` and would list every job, so `prepare_jobs` also filters client-side. A plain
   `squeue` makes no extra RPC.
 
@@ -57,14 +69,14 @@ Kind-dependent decisions follow the launch-kind rule in
 General CLI > env > defaults ordering is in
 `docs/knowledge/common/slurm-compatibility.md`. Crate-specific rules:
 
-- Output-twin exclusions: sbatch never reads `SPUR_JOB_NAME` or
-  `SPUR_NODELIST`, and sbatch/salloc read only `SBATCH_*`/`SALLOC_*` for
-  `--cpus-per-gpu`/`--mem-per-gpu`, never the `SPUR_*_PER_GPU` twins. These are
-  injected into running jobs; reading them would make a nested submit inherit
-  the parent's placement or sizing.
-- srun reads `SLURM_*` because those are inherited from the allocation. `--export`:
-  `SPUR_EXPORT_ENV` > `SRUN_EXPORT_ENV` > `SLURM_EXPORT_ENV`.
-- **salloc**: same pattern as srun, with `SALLOC_*` variants.
+- `input_env.rs` has one table per command: the variables it reads for each option, strongest
+  first. A row for a new option has to be filled in for all three.
+- sbatch and salloc never read a variable that Spur writes into jobs
+  (`spur_env::is_written_by_spur`), such as `SPUR_JOB_NAME`, `SPUR_NODELIST` or
+  `SPUR_CPUS_PER_GPU`: a job submitted from inside another would inherit that job's
+  placement or size. `sbatch_and_salloc_never_read_what_a_job_carries` checks it.
+- srun does read them, and their `SLURM_*` twins, because a step takes the shape of its
+  allocation. `--export`: `SPUR_EXPORT_ENV` > `SRUN_EXPORT_ENV` > `SLURM_EXPORT_ENV`.
 
 ## Pitfalls
 

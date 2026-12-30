@@ -83,7 +83,7 @@ _CHECKPOINT_PROGRESS_WAIT_SECS = _CHECKPOINT_PROGRESS_LINES + _SLACK_SECS
 
 # Time limit of the stubborn job. It has to outlast the srun step starting and installing
 # its traps, which is awaited after the job is already running.
-_STUBBORN_TIME_LIMIT = "00:00:30"
+_STUBBORN_TIME_LIMIT_MINUTES = 1
 # A "still running" probe spans a window long enough to hold a tick at one a second. It ends
 # this far before a kill wait expires: 2 s when timed from the moment the signal is requested,
 # which can only be early; 9 s when timed from observing COMPLETING, which polling makes late.
@@ -769,12 +769,12 @@ class TestTimeLimitKillWait:
             "kill-wait-stubborn.sh",
             "#!/bin/bash\ntrap '' TERM\nsleep 300\n",
         )
-        job_id = parse_job_id(cluster.sbatch(["-J", "kill-wait-tl", "--time=00:00:20", script]))
+        job_id = parse_job_id(cluster.sbatch(["-J", "kill-wait-tl", "--time=1", script]))
         assert job_id is not None
 
         try:
-            # The watchdog runs on a tick, so allow for it on top of the 20 s limit.
-            wait_job_state(cluster, job_id, "CG", timeout=_SLACK_SECS + 20)
+            # The watchdog runs on a tick, so allow for it on top of the 60 s limit.
+            wait_job_state(cluster, job_id, "CG", timeout=_SLACK_SECS + 60)
             in_completing_since = time.time()
 
             # kill_wait_secs stays at its 5 s default, and the 30 s default of
@@ -829,10 +829,11 @@ class TestTimeLimitKillWaitReachesSteps:
 
     def test_time_limit_kill_wait_reaches_srun_steps(self, cluster):
         job = _submit_stubborn(cluster, "limit-wait", node=cluster.node_names[0],
-                               sbatch_args=[f"--time={_STUBBORN_TIME_LIMIT}"])
+                               sbatch_args=[f"--time={_STUBBORN_TIME_LIMIT_MINUTES}"])
 
         try:
-            wait_job_state(cluster, job.job_id, "CG", timeout=_SLACK_SECS + 30)
+            wait_job_state(cluster, job.job_id, "CG",
+                           timeout=_STUBBORN_TIME_LIMIT_MINUTES * 60 + _SLACK_SECS)
             in_completing_since = time.time()
 
             _assert_ticking_through_kill_wait(

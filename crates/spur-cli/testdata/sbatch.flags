@@ -1,0 +1,67 @@
+account: -A --account values=1 repeat=last-wins | Account
+array: -a --array values=1 repeat=last-wins | Job array (e.g., "0-99%10")
+bb: --bb values=1 repeat=last-wins | Burst buffer spec ("capacity=NNN;stage_in:cmd;stage_out:cmd"); capacity in GB
+begin: --begin values=1 repeat=last-wins | Earliest start time (ISO 8601, e.g. "2026-03-22T10:00:00Z" or "now+1hour")
+chdir: -D --chdir values=1 repeat=last-wins | Working directory
+comment: --comment values=1 repeat=last-wins | Comment
+constraint: -C --constraint values=1 repeat=last-wins | Required node features and GPU predicates: gpu.<field><op><value>, same(gpu.<field>)
+container_auth_socket: --container-auth-socket repeat=last-wins | Mount the node's credential mint socket into the container, so a nested srun there can authenticate (anything in the container can then act on the cluster as you)
+container_entrypoint: --container-entrypoint values=1 repeat=last-wins | Shell command run inside the container before the job script
+container_env: --container-env values=1 repeat=adds | Set environment variable inside container (KEY=VAL)
+container_image: --container-image values=1 repeat=last-wins | Container image (OCI ref or squashfs path)
+container_mount_home: --container-mount-home repeat=last-wins | Mount user home directory in container
+container_mounts: --container-mounts values=1 repeat=adds | Container mounts, repeatable or comma-separated ("/src:/dst:ro", "tmpfs:/dst:size=1G")
+container_name: --container-name values=1 repeat=last-wins | Named container (persists across jobs)
+container_readonly: --container-readonly repeat=last-wins | Read-only container rootfs (not yet implemented; rejected at submission)
+container_remap_root: --container-remap-root repeat=last-wins | Remap user to root inside container
+container_workdir: --container-workdir values=1 repeat=last-wins | Working directory inside the container
+controller: --controller values=1 default=["http://localhost:6817"] env="SPUR_CONTROLLER_ADDR" repeat=last-wins | Controller address
+cpus_per_gpu: --cpus-per-gpu values=1 repeat=last-wins | CPUs per allocated GPU
+cpus_per_task: -c --cpus-per-task values=1 repeat=last-wins | CPUs per task
+deadline: --deadline values=1 repeat=last-wins | Cancel if still pending after this time (ISO 8601)
+dependency: -d --dependency values=1 repeat=last-wins | Job dependency (e.g., "afterok:123")
+distribution: -m --distribution values=1 repeat=last-wins | Task distribution (block, cyclic, plane, arbitrary)
+error: -e --error values=1 repeat=last-wins | Stderr file path (supports %j for job ID)
+exclude: -x --exclude values=1 repeat=last-wins | Exclude nodes
+exclusive: --exclusive repeat=last-wins | Exclusive node access
+export: --export values=1 default=["ALL"] repeat=last-wins | Export environment variables
+gpus: -G --gpus values=1 repeat=last-wins | GPUs total across the job (e.g., "4" or "mi300x:4")
+gpus_per_node: --gpus-per-node values=1 repeat=last-wins | GPUs per node
+gpus_per_task: --gpus-per-task values=1 repeat=last-wins | GPUs per task
+gres: --gres values=1 split=, repeat=last-wins | Generic resources (e.g., "gpu:4", "gpu:mi300x:8")
+het_group: --het-group values=1 repeat=last-wins | Heterogeneous job component index (0 = first component)
+hold: -H --hold repeat=last-wins | Hold job
+job_name: -J --job-name values=1 repeat=last-wins | Job name
+k8s: --k8s values=0..=1 repeat=last-wins needs-equals | Run this job as a Kubernetes cluster on its nodes (requires --exclusive and --k8s-name). The optional value is the distribution and needs `=` (--k8s=k0s): `--k8s k0s` would read k0s as the script (sbatch) or the command (salloc). Only k0s is accepted and it is the default
+k8s_control_plane: --k8s-control-plane values=1 repeat=last-wins | How many of the job's nodes are control-plane nodes: 1, 3 or 5 (default 1)
+k8s_name: --k8s-name values=1 repeat=last-wins | The cluster's name, a DNS label; addresses it in `spur k8s kubeconfig NAME`
+licenses: -L --licenses values=1 repeat=adds | Licenses (e.g., "fluent:5", "matlab:1")
+mail_type: --mail-type values=1 repeat=last-wins | Mail notification type (comma-separated: BEGIN,END,FAIL,ALL)
+mail_user: --mail-user values=1 repeat=last-wins | Mail notification user/address
+mem: --mem values=1 repeat=last-wins | Memory per node (e.g., "4G", "4096M", "4096")
+mem_per_cpu: --mem-per-cpu values=1 repeat=last-wins | Memory per CPU
+mem_per_gpu: --mem-per-gpu values=1 repeat=last-wins | Memory per allocated GPU (e.g., "8G")
+mpi: --mpi values=1 default=["none"] repeat=last-wins | MPI type (none, pmix)
+no_requeue: --no-requeue repeat=last-wins replaced-by=requeue | Do not requeue
+nodefile: -F --nodefile values=1 repeat=last-wins replaced-by=nodelist | Read the node list from a file
+nodelist: -w --nodelist values=1 repeat=last-wins replaced-by=nodefile | Node list
+nodes: -N --nodes values=1 default=["1"] repeat=last-wins | Number of nodes
+ntasks: -n --ntasks values=1 repeat=last-wins | Number of tasks (default: one per node)
+ntasks_per_node: --ntasks-per-node values=1 repeat=last-wins | Tasks per node
+open_mode: --open-mode values=1 repeat=last-wins | Output file open mode: "truncate" (default) or "append"
+output: -o --output values=1 repeat=last-wins | Stdout file path (supports %j for job ID)
+parsable: --parsable repeat=last-wins | Print only the job ID on success
+partition: -p --partition values=1 repeat=last-wins | Partition
+qos: -q --qos values=1 repeat=last-wins | QoS
+requeue: --requeue repeat=last-wins replaced-by=no_requeue | Allow requeue
+reservation: --reservation values=1 repeat=last-wins | Target a named reservation
+script: values=1 | The batch script file
+script_args: values=1.. takes-hyphens trailing | Arguments passed to the batch script as $1, $2, etc
+script_placement: --script-placement values=1 repeat=last-wins | Where the batch script runs: auto, batch-host, or all-nodes (default: the cluster's setting)
+spread_job: --spread-job repeat=last-wins | Spread job across least-loaded nodes
+switches: --switches values=1 repeat=last-wins | Most leaf switches for the allocation, and the longest to wait for them (count[@time])
+time: -t --time values=1 repeat=last-wins | Time limit (e.g., "4:00:00", "1-00:00:00")
+time_min: --time-min values=1 repeat=last-wins | Shortest time limit the job could do with (recorded, but --time is never lowered to it)
+topology: --topology values=1 repeat=last-wins | Prefer topology locality (tree/block); none skips the hint. Explicit same-fabric constraints still apply
+wait: -W --wait repeat=last-wins | Block until the job terminates; exit code reflects the job outcome
+wrap: --wrap values=1 repeat=last-wins conflicts=script | Wrap the given command in a minimal shell script (mutually exclusive with a script file)

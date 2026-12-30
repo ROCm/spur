@@ -8,7 +8,7 @@ use crate::job::JobSpec;
 use crate::job_validate::{validate, SpecError};
 
 /// The `sleep infinity` holder a salloc allocation runs on its nodes.
-pub const SALLOC_HOLD_SCRIPT: &str = "#!/bin/bash\nsleep infinity\n";
+pub const HOLD_SCRIPT: &str = "#!/bin/bash\nsleep infinity\n";
 
 /// What a submission runs. It sets every launch flag of the spec, so the spec always classifies as
 /// the kind its work says.
@@ -136,7 +136,7 @@ impl Work {
                 spec.script_args = args;
             }
             Self::Salloc => {
-                spec.script = script(SALLOC_HOLD_SCRIPT.to_owned());
+                spec.script = script(HOLD_SCRIPT.to_owned());
                 spec.interactive = true;
                 spec.client_keepalive = true;
             }

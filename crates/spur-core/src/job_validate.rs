@@ -33,6 +33,8 @@ pub enum SpecError {
     TimeLimit(#[from] TimeLimitError),
     #[error("time_min: {0}")]
     TimeMin(TimeLimitError),
+    #[error("--time-min must not be longer than --time")]
+    MinimumAboveLimit,
     #[error("--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive")]
     MemoryForms,
     #[error("--cpus-per-gpu must be at least 1")]
@@ -94,6 +96,9 @@ fn check_time_limits(spec: &JobSpec) -> Result<(), SpecError> {
     }
     if let Some(minimum) = spec.time_min {
         check_time_limit(minimum).map_err(SpecError::TimeMin)?;
+        if spec.time_limit.is_some_and(|limit| minimum > limit) {
+            return Err(SpecError::MinimumAboveLimit);
+        }
     }
     Ok(())
 }
@@ -215,6 +220,21 @@ mod tests {
             assert_eq!(validate(&limited(limit)), Ok(()), "{limit}");
             assert_eq!(validate(&with_minimum(limit)), Ok(()), "{limit}");
         }
+    }
+
+    #[test]
+    fn a_minimum_above_the_time_limit_is_refused() {
+        let timed = |limit: Option<i64>, minimum| JobSpec {
+            time_limit: limit.map(Duration::minutes),
+            time_min: Some(Duration::minutes(minimum)),
+            ..batch()
+        };
+        assert_eq!(
+            message(validate(&timed(Some(10), 20))),
+            "--time-min must not be longer than --time"
+        );
+        assert_eq!(validate(&timed(Some(10), 10)), Ok(()));
+        assert_eq!(validate(&timed(None, 20)), Ok(()), "no limit was asked for");
     }
 
     #[test]
