@@ -37,3 +37,5 @@ pub mod stepd;
 pub(crate) mod task_hook;
 pub(crate) mod task_target;
 pub(crate) mod teardown_lease;
+#[cfg(test)]
+mod test_support;

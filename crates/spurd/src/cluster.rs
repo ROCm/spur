@@ -181,6 +181,8 @@ pub struct ClusterSupervisor {
     cfg: ClusterConfig,
     /// systemd unit directory (overridable in tests; `/etc/systemd/system` in production).
     unit_dir: PathBuf,
+    /// Overridable so tests never call the host systemd, which asks a desktop user for a password.
+    systemctl_bin: PathBuf,
 }
 
 impl ClusterSupervisor {
@@ -188,6 +190,7 @@ impl ClusterSupervisor {
         Self {
             cfg,
             unit_dir: PathBuf::from("/etc/systemd/system"),
+            systemctl_bin: PathBuf::from(SYSTEMCTL),
         }
     }
 
@@ -344,7 +347,7 @@ impl ClusterSupervisor {
     }
 
     async fn systemd_available(&self) -> bool {
-        systemctl_output(&["--version"], SYSTEMCTL_PROBE_TIMEOUT)
+        systemctl_output(&self.systemctl_bin, &["--version"], SYSTEMCTL_PROBE_TIMEOUT)
             .await
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -362,7 +365,7 @@ impl ClusterSupervisor {
     }
 
     async fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
-        let out = systemctl_output(args, SYSTEMCTL_CONTROL_TIMEOUT).await?;
+        let out = systemctl_output(&self.systemctl_bin, args, SYSTEMCTL_CONTROL_TIMEOUT).await?;
         if !out.status.success() {
             anyhow::bail!(
                 "systemctl {:?} failed: {}",
@@ -381,7 +384,7 @@ impl ClusterSupervisor {
         let mut args: Vec<&str> = verb.to_vec();
         args.push(&unit);
         status_verdict(
-            systemctl_output(&args, SYSTEMCTL_PROBE_TIMEOUT).await,
+            systemctl_output(&self.systemctl_bin, &args, SYSTEMCTL_PROBE_TIMEOUT).await,
             expect,
         )
     }
@@ -404,6 +407,7 @@ impl ClusterSupervisor {
     async fn component_state_probe(&self) -> Option<String> {
         let unit = self.unit_file_name();
         let out = systemctl_output(
+            &self.systemctl_bin,
             &["show", &unit, "-p", "ActiveState", "--value"],
             SYSTEMCTL_PROBE_TIMEOUT,
         )
@@ -428,6 +432,7 @@ impl ClusterSupervisor {
     async fn unit_restart_count(&self) -> Option<u64> {
         let unit = self.unit_file_name();
         let out = systemctl_output(
+            &self.systemctl_bin,
             &["show", &unit, "-p", "NRestarts", "--value"],
             SYSTEMCTL_PROBE_TIMEOUT,
         )
@@ -447,6 +452,7 @@ impl ClusterSupervisor {
     async fn unit_owner(&self) -> UnitOwner {
         let unit = self.unit_file_name();
         let out = match systemctl_output(
+            &self.systemctl_bin,
             &["show", &unit, "-p", "FragmentPath", "--value"],
             SYSTEMCTL_PROBE_TIMEOUT,
         )
@@ -511,7 +517,14 @@ impl ClusterSupervisor {
     /// other state is not stopped.
     async fn unit_is_stopped(&self) -> bool {
         let unit = self.unit_file_name();
-        stopped_verdict(systemctl_output(&["is-active", &unit], SYSTEMCTL_PROBE_TIMEOUT).await)
+        stopped_verdict(
+            systemctl_output(
+                &self.systemctl_bin,
+                &["is-active", &unit],
+                SYSTEMCTL_PROBE_TIMEOUT,
+            )
+            .await,
+        )
     }
 
     /// Purges even when `k0s reset` fails: a surviving token, minted against the torn-down CA,
@@ -1421,6 +1434,8 @@ async fn within<T>(
         .map_err(|_| anyhow::anyhow!("timed out after {}s trying to {what}", limit.as_secs()))?
 }
 
+const SYSTEMCTL: &str = "systemctl";
+
 /// Bound on one read-only `systemctl` probe, which runs under the fence in the heal tick.
 const SYSTEMCTL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1434,8 +1449,12 @@ const K0S_RESET_TIMEOUT: Duration = Duration::from_secs(600);
 const HEAL_STEP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Runs `systemctl` for at most `limit` and kills it on timeout, which fails with `TimedOut`.
-async fn systemctl_output(args: &[&str], limit: Duration) -> std::io::Result<std::process::Output> {
-    let run = Command::new("systemctl")
+async fn systemctl_output(
+    systemctl_bin: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> std::io::Result<std::process::Output> {
+    let run = Command::new(systemctl_bin)
         .args(args)
         .kill_on_drop(true)
         .output();
@@ -1958,7 +1977,7 @@ async fn list_loaded_slices() -> anyhow::Result<Vec<String>> {
         "--no-pager",
         "spurk8s_*.slice",
     ];
-    let out = systemctl_output(&args, SLICE_SYSTEMCTL_TIMEOUT)
+    let out = systemctl_output(Path::new(SYSTEMCTL), &args, SLICE_SYSTEMCTL_TIMEOUT)
         .await
         .context("list the cluster slices")?;
     anyhow::ensure!(
@@ -1972,7 +1991,7 @@ async fn list_loaded_slices() -> anyhow::Result<Vec<String>> {
 #[cfg(not(test))]
 async fn run_systemctl(args: Vec<String>) -> anyhow::Result<()> {
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = systemctl_output(&argv, SLICE_SYSTEMCTL_TIMEOUT)
+    let out = systemctl_output(Path::new(SYSTEMCTL), &argv, SLICE_SYSTEMCTL_TIMEOUT)
         .await
         .with_context(|| format!("run systemctl {args:?}"))?;
     if !out.status.success() && !benign_stop_failure(&args, &String::from_utf8_lossy(&out.stderr)) {
@@ -2029,6 +2048,7 @@ pub struct K0sAgent {
     /// `[cluster].enabled` from this node's config. When false, `start()` refuses to touch
     /// systemd/k0s — the documented contract for the flag ([`ClusterConfig::enabled`]).
     enabled: bool,
+    systemctl_bin: PathBuf,
     active: Mutex<Option<ClusterSupervisor>>,
     status: Arc<K0sNodeState>,
     job_store: std::sync::RwLock<ClusterJobStore>,
@@ -2171,6 +2191,7 @@ impl K0sAgent {
             storage_provisioner: cfg.storage_provisioner.clone(),
             local_path_dir: cfg.local_path_dir.clone(),
             enabled: cfg.enabled,
+            systemctl_bin: PathBuf::from(SYSTEMCTL),
             active: Mutex::new(None),
             status: Arc::new(K0sNodeState::new()),
             job_store: std::sync::RwLock::new(ClusterJobStore::new(PathBuf::from(
@@ -2320,7 +2341,7 @@ impl K0sAgent {
     /// A bare `ClusterSupervisor` for `role` (no config/token) — used to probe/stop the actual
     /// spurd-owned units by name when there is no tracked component.
     fn probe_supervisor(&self, role: ClusterRole) -> ClusterSupervisor {
-        ClusterSupervisor::new(ClusterConfig {
+        self.supervisor(ClusterConfig {
             role,
             k0s_binary: self.k0s_binary.clone(),
             k0s_config: None,
@@ -2328,6 +2349,13 @@ impl K0sAgent {
             node_ip: None,
             confinement: None,
         })
+    }
+
+    fn supervisor(&self, cfg: ClusterConfig) -> ClusterSupervisor {
+        ClusterSupervisor {
+            systemctl_bin: self.systemctl_bin.clone(),
+            ..ClusterSupervisor::new(cfg)
+        }
     }
 
     /// Re-adopt an already-running spurd-owned k0s unit at startup. A spurd restart leaves the k0s
@@ -2458,7 +2486,7 @@ impl K0sAgent {
             AdoptPlan::NoUnit => return AdoptOutcome::NoUnit,
         };
         match self.probe_supervisor(role).read_cfg_from_unit().await {
-            Ok(cfg) => AdoptOutcome::Running(Box::new(ClusterSupervisor::new(cfg))),
+            Ok(cfg) => AdoptOutcome::Running(Box::new(self.supervisor(cfg))),
             Err(e) => {
                 warn!(
                     unit = role.unit_name(),
@@ -2688,7 +2716,7 @@ impl K0sAgent {
             let outcome = write_cdi_spec().await;
             record_cdi_write(&mut written, outcome, Path::new(CDI_SPEC_PATH));
         }
-        let sup = ClusterSupervisor::new(cfg);
+        let sup = self.supervisor(cfg);
         self.launch_committed(cluster_job_id, role, &written, || async {
             let up = self.bring_up(sup, did_install.then_some(start_began));
             if cluster_job_id == 0 {
@@ -4030,6 +4058,14 @@ mod tests {
         assert_eq!(install, 0.0);
     }
 
+    /// A `systemctl` stand-in that appends each call's arguments to `calls`.
+    fn recording_systemctl(calls: &Path) -> tempfile::TempPath {
+        crate::test_support::executable_script(&format!(
+            "echo \"$*\" >> {}",
+            crate::test_support::shell_path(calls)
+        ))
+    }
+
     #[tokio::test]
     async fn purge_unit_removes_unit_file_and_token() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4037,6 +4073,8 @@ mod tests {
         tokio::fs::create_dir_all(&unit_dir).await.unwrap();
         let token = dir.path().join("token");
         tokio::fs::write(&token, b"secret").await.unwrap();
+        let calls = dir.path().join("systemctl.calls");
+        let systemctl = recording_systemctl(&calls);
 
         let sup = ClusterSupervisor {
             cfg: ClusterConfig {
@@ -4048,6 +4086,7 @@ mod tests {
                 confinement: None,
             },
             unit_dir: unit_dir.clone(),
+            systemctl_bin: systemctl.to_path_buf(),
         };
         // Simulate the installed unit file.
         let unit_path = unit_dir.join(sup.unit_file_name());
@@ -4062,6 +4101,11 @@ mod tests {
         assert!(
             !token.exists(),
             "purge_unit must remove the join token so the node can't rejoin"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap_or_default(),
+            "daemon-reload\n",
+            "purge_unit must reload through the supervisor's systemctl, not the host's"
         );
     }
 
@@ -4335,13 +4379,14 @@ mod tests {
         // fails (e.g. a broken/half-installed k0s binary). A surviving token was minted against the
         // torn-down CA, so the node fails its next join with a kubernetes-ca verification error. The
         // reset failure must still be surfaced (Err), but only AFTER the purge. Drives
-        // `reset_and_purge` directly so no systemd/k0s host state is touched (`k0s reset` fails via a
-        // non-existent binary; `purge_unit`'s trailing daemon-reload is best-effort/ignored).
+        // `reset_and_purge` directly with a stand-in systemctl so no systemd/k0s host state is
+        // touched (`k0s reset` fails via a non-existent binary).
         let dir = tempfile::TempDir::new().unwrap();
         let unit_dir = dir.path().join("systemd");
         tokio::fs::create_dir_all(&unit_dir).await.unwrap();
         let token = dir.path().join("token");
         tokio::fs::write(&token, b"stale-ca-token").await.unwrap();
+        let systemctl = recording_systemctl(&dir.path().join("systemctl.calls"));
 
         let sup = ClusterSupervisor {
             cfg: ClusterConfig {
@@ -4354,6 +4399,7 @@ mod tests {
                 confinement: None,
             },
             unit_dir: unit_dir.clone(),
+            systemctl_bin: systemctl.to_path_buf(),
         };
         let unit_path = unit_dir.join(sup.unit_file_name());
         tokio::fs::write(&unit_path, b"[Unit]\n").await.unwrap();
@@ -4376,7 +4422,10 @@ mod tests {
 
     #[tokio::test]
     async fn stop_clears_unit_active_even_with_no_tracked_supervisor() {
-        let agent = K0sAgent::from_config(&spur_core::config::ClusterConfig::default());
+        let dir = tempfile::TempDir::new().unwrap();
+        let systemctl = recording_systemctl(&dir.path().join("systemctl.calls"));
+        let mut agent = K0sAgent::from_config(&spur_core::config::ClusterConfig::default());
+        agent.systemctl_bin = systemctl.to_path_buf();
         agent.status.set_unit_active(true);
 
         agent.stop(false).await.unwrap();
