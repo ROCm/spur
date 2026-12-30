@@ -16,11 +16,12 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use spur_core::config::HooksConfig;
 use spur_core::device::DeviceClass;
+use spur_core::job::{resolve_output_pattern, OutputPathContext};
 use spur_core::job_request::{effective_ntasks, parse_memory_mb, Work, HOLD_SCRIPT};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CompleteJobStepRequest, ContainerSpec, CreateJobStepRequest, GetJobRequest, GetNodeRequest,
-    JobSpec, JobState, RunStepRequest, StepGres, StepResources, StreamJobOutputChunk,
+    JobInfo, JobSpec, JobState, RunStepRequest, StepGres, StepResources, StreamJobOutputChunk,
     StreamJobOutputRequest, SubmitJobRequest,
 };
 use std::collections::HashMap;
@@ -325,10 +326,34 @@ fn resolve_srun_env(sources: &mut Sources, args: &mut SrunArgs) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct ResolvedIoPaths {
     stdout: String,
     stderr: String,
     stdin: String,
+}
+
+impl ResolvedIoPaths {
+    /// With the names that the patterns of `-o` and `-e` make for this job.
+    async fn named_for_job(
+        &self,
+        client: &mut Controller,
+        job_id: u32,
+        work_dir: &str,
+    ) -> Result<Self> {
+        let mut named = self.clone();
+        if named.stdout.is_empty() && named.stderr.is_empty() {
+            return Ok(named);
+        }
+        let job = client.get_job(GetJobRequest { job_id }).await;
+        let job = job.context("cannot look up the job to name its output files")?;
+        for path in [&mut named.stdout, &mut named.stderr] {
+            if !path.is_empty() {
+                *path = output_path(path, job_id, job.get_ref(), work_dir);
+            }
+        }
+        Ok(named)
+    }
 }
 
 /// Resolve I/O paths from CLI args. When `-o` is set but `-e` is not,
@@ -664,27 +689,22 @@ async fn require_step_resources_capability(
     .await
 }
 
-async fn emit_step_output(
-    io: &ResolvedIoPaths,
-    job_id: u32,
-    work_dir: &str,
-    stdout: &str,
-    stderr: &str,
-) {
+/// Writes a step's output to the files of `io`, or prints what has none.
+async fn emit_step_output(io: &ResolvedIoPaths, stdout: &str, stderr: &str) {
     let stderr_appends = !io.stderr.is_empty() && io.stderr == io.stdout;
 
     if !stdout.is_empty() {
         if io.stdout.is_empty() {
             print!("{stdout}");
         } else {
-            write_step_file(stdout, &io.stdout, job_id, work_dir, false).await;
+            write_step_file(stdout, &io.stdout, false).await;
         }
     }
     if !stderr.is_empty() {
         if io.stderr.is_empty() {
             eprint!("{stderr}");
         } else {
-            write_step_file(stderr, &io.stderr, job_id, work_dir, stderr_appends).await;
+            write_step_file(stderr, &io.stderr, stderr_appends).await;
         }
     }
 }
@@ -891,7 +911,7 @@ async fn dispatch_step(
 ) -> Result<StepDispatchResult> {
     let args = params.args;
     let work_dir = params.work_dir;
-    let io = params.io;
+    let io = params.io.named_for_job(client, job_id, work_dir).await?;
     let step_mpi = params.mpi;
     let limit = args.wait.start();
     let ntasks = effective_ntasks(
@@ -1023,7 +1043,7 @@ async fn dispatch_step(
     };
 
     if !streamed {
-        emit_step_output(io, job_id, work_dir, &resp.stdout, &resp.stderr).await;
+        emit_step_output(&io, &resp.stdout, &resp.stderr).await;
     }
     for warning in &resp.warnings {
         eprintln!("srun: {warning}");
@@ -1289,29 +1309,24 @@ async fn run_standalone_srun(
     let ended = job_runtime::wait_for_end(&mut client, &args.controller, job_id, "srun").await?;
     let has_output = matches!(ended.state, JobState::JobCompleted | JobState::JobFailed);
     if has_output && !output_streamed && io.stdout.is_empty() {
-        print_job_output(work_dir, &io.stdout, job_id).await;
+        print_job_output(&output_path("", job_id, &running, work_dir)).await;
     }
     finish(&format!("job {job_id}"), ended, hooks, work_dir).await
 }
 
-/// Client-side output path resolution, mirroring the agent's logic.
-fn resolve_output_path_client(pattern: &str, job_id: u32, work_dir: &str) -> String {
-    let resolved = if pattern.is_empty() {
-        format!("spur-{}.out", job_id)
-    } else {
-        pattern
-            .replace("%j", &job_id.to_string())
-            .replace("%J", &job_id.to_string())
+/// The file that `pattern` names for the job, as the agent names it for a batch job.
+fn output_path(pattern: &str, job_id: u32, job: &JobInfo, work_dir: &str) -> String {
+    let of_array = |id| (job.array_job_id > 0).then_some(id);
+    let context = OutputPathContext {
+        job_id,
+        name: &job.name,
+        user: &job.user,
+        work_dir,
+        node: None,
+        array_job_id: of_array(job.array_job_id),
+        array_task_id: of_array(job.array_task_id),
     };
-
-    if std::path::Path::new(&resolved).is_absolute() {
-        resolved
-    } else {
-        std::path::PathBuf::from(work_dir)
-            .join(resolved)
-            .to_string_lossy()
-            .into()
-    }
+    resolve_output_pattern(pattern, &context)
 }
 
 /// Wrap the command argv in a bash script for batch submission.
@@ -1567,17 +1582,15 @@ async fn finish(what: &str, ended: Ended, hooks: &HooksConfig, work_dir: &str) -
     std::process::exit(ended.exit_status());
 }
 
-async fn print_job_output(work_dir: &str, stdout_path: &str, job_id: u32) {
-    let path = resolve_output_path_client(stdout_path, job_id, work_dir);
-    if let Ok(content) = tokio::fs::read_to_string(&path).await {
+async fn print_job_output(path: &str) {
+    if let Ok(content) = tokio::fs::read_to_string(path).await {
         print!("{content}");
     }
 }
 
 /// Write step output to a file, used by step dispatch for stdout and stderr.
-async fn write_step_file(content: &str, pattern: &str, job_id: u32, work_dir: &str, append: bool) {
-    let resolved = resolve_output_path_client(pattern, job_id, work_dir);
-    if let Some(parent) = std::path::Path::new(&resolved).parent() {
+async fn write_step_file(content: &str, path: &str, append: bool) {
+    if let Some(parent) = std::path::Path::new(path).parent() {
         tokio::fs::create_dir_all(parent).await.ok();
     }
     let result = if append {
@@ -1585,17 +1598,17 @@ async fn write_step_file(content: &str, pattern: &str, job_id: u32, work_dir: &s
         match tokio::fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .open(&resolved)
+            .open(path)
             .await
         {
             Ok(mut f) => f.write_all(content.as_bytes()).await,
             Err(e) => Err(e),
         }
     } else {
-        tokio::fs::write(&resolved, content).await
+        tokio::fs::write(path, content).await
     };
     if let Err(e) = result {
-        eprintln!("srun: warning: failed to write to {}: {}", resolved, e);
+        eprintln!("srun: warning: failed to write to {path}: {e}");
     }
 }
 
@@ -3009,27 +3022,25 @@ mod tests {
     }
 
     #[test]
-    fn resolve_output_path_client_defaults() {
-        assert_eq!(
-            resolve_output_path_client("", 42, "/work"),
-            "/work/spur-42.out"
-        );
-    }
-
-    #[test]
-    fn resolve_output_path_client_pattern() {
-        assert_eq!(
-            resolve_output_path_client("results-%j.log", 99, "/home/user"),
-            "/home/user/results-99.log"
-        );
-    }
-
-    #[test]
-    fn resolve_output_path_client_absolute() {
-        assert_eq!(
-            resolve_output_path_client("/shared/output-%j.txt", 7, "/work"),
-            "/shared/output-7.txt"
-        );
+    fn an_output_file_is_named_after_its_job() {
+        let job = |name: &str, array_job_id| spur_proto::JobInfo {
+            name: name.into(),
+            user: "alice".into(),
+            array_job_id,
+            array_task_id: 3,
+            ..Default::default()
+        };
+        for (pattern, job, path) in [
+            ("", job("train", 0), "/work/spur-42.out"),
+            ("%x-%u-%j.out", job("train", 0), "/work/train-alice-42.out"),
+            ("%A_%a.out", job("train", 40), "/work/40_3.out"),
+            ("%A_%a.out", job("train", 0), "/work/%A_%a.out"),
+            ("/shared/%j.out", job("train", 0), "/shared/42.out"),
+            // The name of a job is no way out of the working directory.
+            ("%x.out", job("/etc/x", 0), "/work/etc/x.out"),
+        ] {
+            assert_eq!(output_path(pattern, 42, &job, "/work"), path);
+        }
     }
 
     #[test]
@@ -4977,6 +4988,7 @@ mod tests {
         ]);
         let (addr, capture) = crate::mock_controller::spawn().await;
         capture.set_get_job_sequence(vec![spur_proto::JobInfo {
+            name: "train".into(),
             nodelist: if mode == "streamed" {
                 "127.0.0.1"
             } else {
@@ -5001,8 +5013,8 @@ mod tests {
         let mut io = empty_io();
         let dir = tempfile::TempDir::new().unwrap();
         if mode == "redirected" {
-            io.stdout = dir.path().join("stdout").to_str().unwrap().into();
-            io.stderr = dir.path().join("stderr").to_str().unwrap().into();
+            io.stdout = "%x.out".into();
+            io.stderr = "%x.err".into();
         }
         let params = StepDispatchParams {
             args: &args,
@@ -5029,14 +5041,10 @@ mod tests {
             }
         );
         if mode == "redirected" {
-            assert_eq!(
-                std::fs::read_to_string(&io.stdout).unwrap(),
-                "workload output\n"
-            );
-            assert_eq!(
-                std::fs::read_to_string(&io.stderr).unwrap(),
-                "workload output\n"
-            );
+            for file in ["train.out", "train.err"] {
+                let written = std::fs::read_to_string(dir.path().join(file)).unwrap();
+                assert_eq!(written, "workload output\n");
+            }
         }
     }
 

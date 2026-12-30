@@ -109,8 +109,10 @@ Common options:
      - Prefix each output line with its task rank.
    * - ``--output``
      - ``-o``
-     - File for stdout. ``%j`` expands to the job ID; if ``-o`` is set but
-       ``-e`` is not, stderr follows stdout.
+     - File for stdout. ``%j`` expands to the job's ID, ``%x`` to its name and
+       ``%u`` to its user. In a job of an array, ``%A`` expands to the array's ID
+       and ``%a`` to the index. If ``-o`` is set but ``-e`` is not, stderr
+       follows stdout.
    * - ``--error``
      - ``-e``
      - File for stderr.
