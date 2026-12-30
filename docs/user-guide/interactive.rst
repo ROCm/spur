@@ -15,11 +15,10 @@ live. It operates in two modes:
 
 - **Standalone** — when run outside an allocation, it submits a new job, waits
   for the allocation, streams output from the node agent, and exits with the
-  job's exit code. Pressing Ctrl-C cancels the job. After the allocation is
-  granted, standalone ``srun`` (including ``--pty``) resolves the job owner from
-  the controller for step, keepalive, and cancel RPCs, the same way
-  ``srun`` does
-  inside an ``salloc`` shell via ``SPUR_JOB_USER``.
+  job's exit code. Ctrl-C cancels the job (see :ref:`interrupting-jobs`). After
+  the allocation is granted, standalone ``srun`` (including ``--pty``) resolves
+  the job owner from the controller for step, keepalive, and cancel RPCs, the
+  same way ``srun`` does inside an ``salloc`` shell via ``SPUR_JOB_USER``.
 - **Step mode** — when run inside an existing allocation (``SPUR_JOB_ID`` is set,
   as under ``salloc`` or in a batch script), it creates a *job step* against the
   parent allocation instead of submitting a new job.
@@ -139,7 +138,7 @@ it to start (up to 300 seconds), then spawns your ``$SHELL`` with the allocation
 environment exported (``SPUR_JOB_ID``, ``SPUR_JOB_USER``, ``SPUR_NODELIST``,
 ``SPUR_NNODES``, ``SPUR_NTASKS``, ``SPUR_CPUS_PER_TASK``, the
 partition/account/QOS variables, and their ``SLURM_*`` twins). When you exit the
-shell, the allocation is released. Ctrl-C cancels it.
+shell, the allocation is released. To cancel it, see :ref:`interrupting-jobs`.
 
 By default that shell runs on the host where you typed ``salloc``, not on the
 allocated node, as in Slurm. Commands at its prompt run on the submit host
@@ -394,7 +393,7 @@ a shell on the node never sees the end of piped input and would wait forever.
 ``--interactive-step`` still forces the node shell; piped input must then end
 with an explicit ``exit``. The terminal you run ``salloc`` from still switches to
 raw mode for the session, so a typed Ctrl-C does not interrupt it; send SIGINT
-to ``salloc`` (``kill -INT``) to cancel the allocation instead.
+or SIGTERM to ``salloc`` (``kill``) to cancel the allocation instead.
 
 Limitations:
 
@@ -412,6 +411,30 @@ Limitations:
   its session (for example the first node's ``spurd`` is down for longer than
   ``salloc``'s reconnect attempts), it releases the allocation. With the shell
   on the submit host, losing an ``srun --pty`` costs only that terminal.
+
+.. _interrupting-jobs:
+
+Interrupting ``srun`` and ``salloc``
+------------------------------------
+
+Ctrl-C (``SIGINT``), ``SIGTERM`` (``kill``, ``timeout``, a CI runner) and
+``SIGHUP`` (a closed terminal) all end the command the same way:
+
+- A job that the command submitted is cancelled, whether it still waits for nodes
+  or already runs.
+- Inside an allocation, ``srun`` gives up its step. The job goes on.
+
+The command then exits with 128 plus the number of the signal, for example 130
+for Ctrl-C. One Ctrl-C is enough, where Slurm's ``srun`` asks for a second one
+within a second. In a ``--pty`` session, a typed Ctrl-C goes to the remote
+terminal instead.
+
+To let ``srun`` outlive your terminal, start it with ``nohup``, which keeps it
+from seeing ``SIGHUP``. ``SIGKILL`` cannot be caught: a job whose client was
+killed that way ends when the controller misses the client (``inactive_limit_secs``).
+
+``sbatch --wait`` cancels its job only on Ctrl-C. Any other signal ends the wait
+and leaves the job alone.
 
 Attach to a Running Job — ``sattach``
 -------------------------------------

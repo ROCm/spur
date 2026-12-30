@@ -4,6 +4,7 @@
 use crate::clap_exit::usage_error;
 use crate::env_defaults::{apply_flag, apply_parsed_opt, apply_str, env_flag};
 use crate::input_env::{self, SBATCH};
+use crate::interrupt::{CancelsJob, Signals};
 use crate::job_opts::{
     license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts,
 };
@@ -698,7 +699,15 @@ pub async fn main_with_args(cli_args: Vec<String>) -> Result<()> {
     if wait {
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        crate::interactive::install_ctrl_c_cancel(client.clone(), job_id, submit_user, "sbatch");
+        // Another signal ends only the wait, as in Slurm: the job does not need it.
+        let _interrupt = CancelsJob::on(
+            Signals::interrupt()?,
+            client.clone(),
+            controller.clone(),
+            job_id,
+            submit_user,
+            "sbatch",
+        );
         let ended = job_runtime::wait_for_end(&mut client, &controller, job_id, "sbatch").await?;
         std::process::exit(ended.exit_status());
     }

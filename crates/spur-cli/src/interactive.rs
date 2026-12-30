@@ -5,8 +5,8 @@ use crate::job_runtime::{self, Controller};
 use anyhow::{Context, Result};
 use spur_proto::proto::slurm_agent_client::SlurmAgentClient;
 use spur_proto::proto::{
-    interactive_input, interactive_output, CancelJobRequest, GetJobRequest, InitSession,
-    InteractiveInput, JobKeepaliveRequest,
+    interactive_input, interactive_output, GetJobRequest, InitSession, InteractiveInput,
+    JobKeepaliveRequest,
 };
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -158,53 +158,6 @@ fn allocation_env_job_user(job_id: u32) -> Option<String> {
         .ok()?;
     let user = user.trim().to_string();
     (!user.is_empty()).then_some(user)
-}
-
-/// Username for cancel RPCs when submit-time ``whoami`` may differ from the
-/// controller's bound owner (for example after JWT submit).
-pub async fn resolve_job_owner_for_cancel(
-    client: &mut Controller,
-    job_id: u32,
-    submit_user: &str,
-) -> String {
-    match client.get_job(GetJobRequest { job_id }).await {
-        Ok(resp) => {
-            let owner = resp.into_inner().user;
-            if owner.is_empty() {
-                submit_user.to_string()
-            } else {
-                owner
-            }
-        }
-        Err(_) => submit_user.to_string(),
-    }
-}
-
-/// Spawn a Ctrl-C handler that cancels `job_id` and exits 130.
-pub fn install_ctrl_c_cancel(
-    client: Controller,
-    job_id: u32,
-    submit_user: String,
-    tool: &'static str,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut client = client;
-        if tokio::signal::ctrl_c().await.is_ok() {
-            // process::exit skips RawModeGuard's drop, so a SIGINT that lands
-            // during a PTY session would otherwise leave the terminal raw.
-            let _ = crossterm::terminal::disable_raw_mode();
-            eprintln!("\n{tool}: cancelling job {job_id}...");
-            let cancel_user = resolve_job_owner_for_cancel(&mut client, job_id, &submit_user).await;
-            let _ = client
-                .cancel_job(CancelJobRequest {
-                    job_id,
-                    signal: 2,
-                    user: cancel_user,
-                })
-                .await;
-            std::process::exit(130);
-        }
-    })
 }
 
 /// Propagate the caller's auth token into a child process (allocation shell).
@@ -611,28 +564,6 @@ mod tests {
             msg.contains("failed to look up job owner"),
             "unexpected error: {msg}"
         );
-    }
-
-    #[tokio::test]
-    #[serial(env_injection)]
-    async fn resolve_job_owner_for_cancel_uses_controller_owner() {
-        let _env = EnvGuard::new();
-        let (addr, capture) = mock_controller::spawn().await;
-        capture.set_get_job_user("bound-owner");
-        let mut client = mock_controller::client(addr).await;
-        let user = resolve_job_owner_for_cancel(&mut client, 3, "submit-wire-name").await;
-        assert_eq!(user, "bound-owner");
-    }
-
-    #[tokio::test]
-    #[serial(env_injection)]
-    async fn resolve_job_owner_for_cancel_falls_back_on_get_job_error() {
-        let _env = EnvGuard::new();
-        let (addr, capture) = mock_controller::spawn().await;
-        capture.set_get_job_error(Code::Unavailable);
-        let mut client = mock_controller::client(addr).await;
-        let user = resolve_job_owner_for_cancel(&mut client, 3, "submit-wire-name").await;
-        assert_eq!(user, "submit-wire-name");
     }
 
     #[test]

@@ -73,6 +73,8 @@ pub(crate) struct StepCapture {
     /// Number of `SubmitJob` calls the mock received, so a test can assert a
     /// client-side refusal never reached the controller.
     submit_job_calls: Arc<AtomicU32>,
+    /// Whether `SubmitJob` never gets an answer.
+    submit_job_hangs: Arc<AtomicBool>,
     /// The `JobSpec` of every `SubmitJob` the mock received.
     submitted_specs: Arc<Mutex<Vec<proto::JobSpec>>>,
     /// When set, `ping` fails with this code instead of answering capabilities.
@@ -352,6 +354,10 @@ impl StepCapture {
         self.submit_job_calls.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn hang_submit_job(&self) {
+        self.submit_job_hangs.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn submitted_specs(&self) -> Vec<proto::JobSpec> {
         self.submitted_specs.lock().unwrap().clone()
     }
@@ -589,6 +595,9 @@ mock_controller_impl! {
             request: tonic::Request<proto::SubmitJobRequest>,
         ) -> Result<tonic::Response<proto::SubmitJobResponse>, tonic::Status> {
             self.capture.submit_job_calls.fetch_add(1, Ordering::SeqCst);
+            if self.capture.submit_job_hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if let Some(spec) = request.into_inner().spec {
                 self.capture.submitted_specs.lock().unwrap().push(spec);
             }

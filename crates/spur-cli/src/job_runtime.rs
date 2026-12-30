@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
-use spur_proto::proto::{GetJobRequest, JobInfo, JobState};
+use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobState};
 use tonic::{Code, Status};
 
 pub(crate) type Controller = SlurmControllerClient<spur_client::auth::AuthChannel>;
@@ -223,6 +223,58 @@ impl<'a> Watch<'a> {
     }
 }
 
+/// Bounds giving a job up, so that a stuck controller does not keep the user's shell. Nothing is
+/// stranded: a job without its client ends at the latest with InactiveLimit or its time limit.
+const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cancels the job, or says that it could not.
+pub(crate) async fn cancel(
+    client: &mut Controller,
+    controllers: &str,
+    job_id: u32,
+    submit_user: &str,
+    tool: &str,
+) {
+    let cancel = async {
+        let user = owner(client, controllers, job_id, submit_user).await;
+        // Signal 0 is "cancel"; any other is one to send to the job.
+        let request = |mut client: Controller| {
+            let (signal, user) = (0, user.clone());
+            async move {
+                let request = CancelJobRequest {
+                    job_id,
+                    signal,
+                    user,
+                };
+                client.cancel_job(request).await
+            }
+        };
+        ask(client, controllers, request).await
+    };
+    let failure = match tokio::time::timeout(GIVE_UP_TIMEOUT, cancel).await {
+        Ok(Ok(_)) => return,
+        Ok(Err(status)) => status.message().to_owned(),
+        Err(_) => "timed out".to_owned(),
+    };
+    eprintln!("{tool}: warning: could not cancel job {job_id}: {failure}");
+}
+
+/// Whom the controller has as the job's owner. That can be another name than the one it was
+/// submitted with, for example that of a JWT.
+async fn owner(
+    client: &mut Controller,
+    controllers: &str,
+    job_id: u32,
+    submit_user: &str,
+) -> String {
+    let look =
+        |mut client: Controller| async move { client.get_job(GetJobRequest { job_id }).await };
+    match ask(client, controllers, look).await {
+        Ok(job) if !job.get_ref().user.is_empty() => job.into_inner().user,
+        _ => submit_user.to_owned(),
+    }
+}
+
 /// Makes a request of the controller. If that fails, makes it of each configured controller over a
 /// new connection, and stays with the first that answers.
 ///
@@ -329,6 +381,27 @@ mod tests {
             JobRequeued,
         ] {
             assert_eq!(Ended::of(state, &JobInfo::default()), None, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_is_cancelled_in_the_name_of_its_owner() {
+        let unknown = Err(Code::NotFound);
+        for (owner, user) in [(Ok("alice"), "alice"), (Ok(""), "uday"), (unknown, "uday")] {
+            let (addr, capture) = mock_controller::spawn().await;
+            match owner {
+                Ok(owner) => capture.set_get_job_user(owner),
+                Err(code) => capture.set_get_job_error(code),
+            }
+            let mut client = mock_controller::client(addr).await;
+            cancel(&mut client, &addr.to_string(), 3, "uday", "salloc").await;
+            let (job_id, signal, user) = (3, 0, user.into());
+            let expected = CancelJobRequest {
+                job_id,
+                signal,
+                user,
+            };
+            assert_eq!(capture.cancel_job_requests(), [expected]);
         }
     }
 

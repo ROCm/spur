@@ -17,6 +17,7 @@ mod gres_fmt;
 mod image;
 mod input_env;
 mod interactive;
+mod interrupt;
 mod job_id_arg;
 mod job_opts;
 mod job_runtime;

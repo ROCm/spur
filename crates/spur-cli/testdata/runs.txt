@@ -115,3 +115,91 @@ SPUR_JOB_ID=42 srun hostname | a step that succeeds
 SPUR_JOB_ID=42 srun hostname | a step that exits with 7
     srun: job 42 failed with exit code 7
     exit 7
+salloc --interactive-step | a shell that exits with 3
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 3
+srun --pty bash | a command that exits with 7
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: opening interactive session on n[1-2]
+    > CompleteJob exit_code=7 user=alice
+    exit 7
+SPUR_JOB_ID=42 srun --pty bash | a step that exits with 7
+    exit 7
+sbatch --wait --wrap=true | SIGINT while it waits
+    sbatch: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+sbatch --wait --wrap=true | SIGTERM while it waits
+    killed by signal 15
+salloc | SIGTERM while it submits the job
+    exit 143
+salloc | SIGINT while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+salloc | SIGTERM while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+salloc | SIGHUP while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 129
+salloc | SIGHUP while the shell runs
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 129
+srun hostname | SIGINT while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+srun hostname | SIGTERM while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+srun hostname | SIGHUP while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 129
+srun hostname | SIGTERM while the command runs
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+srun --pty bash | SIGTERM while the command runs
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: opening interactive session on n[1-2]
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+nohup srun hostname | SIGHUP while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+SPUR_JOB_ID=42 srun hostname | SIGTERM while a step runs
+    srun: step terminated
+    exit 143

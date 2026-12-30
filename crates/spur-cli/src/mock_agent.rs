@@ -30,6 +30,8 @@ pub(crate) struct ScriptedStream {
 /// or an immediate error standing in for the job's interactive slot still
 /// looking busy from a just-missed prior attempt.
 pub(crate) enum ScriptedSession {
+    /// The session opens and goes on for good.
+    Open,
     Disconnect,
     Exit(i32),
     Hang,
@@ -177,6 +179,7 @@ mock_agent_impl! {
                     | Some(ScriptedSession::Disconnect)
                     | Some(ScriptedSession::Hang)
                     | Some(ScriptedSession::AlreadyExists) => {}
+                    Some(ScriptedSession::Open) => tx.closed().await,
                     Some(ScriptedSession::Exit(code)) => {
                         let _ = tx
                             .send(Ok(proto::InteractiveOutput {

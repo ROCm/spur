@@ -4,6 +4,7 @@
 use crate::env_defaults::{apply_flag, apply_str};
 use crate::image::resolve_srun_image;
 use crate::input_env::{self, SRUN};
+use crate::interrupt::{self, CancelsJob, Signals};
 use crate::job_opts::{
     license_gres, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
     MEM_CONFLICT,
@@ -670,14 +671,6 @@ async fn require_step_resources_capability(
     .await
 }
 
-fn install_ctrl_c_cancel(
-    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    submit_user: String,
-) -> tokio::task::JoinHandle<()> {
-    crate::interactive::install_ctrl_c_cancel(client, job_id, submit_user, "srun")
-}
-
 async fn emit_step_output(
     io: &ResolvedIoPaths,
     job_id: u32,
@@ -1174,38 +1167,6 @@ async fn conclude_pty_session(
     }
 }
 
-// A waiting step is abandoned on SIGINT, SIGTERM, or SIGHUP alike, so one
-// future races all three and reports which one fired. Signal registration
-// (`install`) is split out from the wait so a test can raise the real signal
-// right after registering, with no window where it could hit the default
-// disposition.
-struct TerminatingSignals {
-    sigterm: tokio::signal::unix::Signal,
-    sighup: tokio::signal::unix::Signal,
-}
-
-impl TerminatingSignals {
-    fn install() -> Result<Self> {
-        use tokio::signal::unix::{signal, SignalKind};
-        Ok(Self {
-            sigterm: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
-            sighup: signal(SignalKind::hangup()).context("install SIGHUP handler")?,
-        })
-    }
-
-    async fn wait(&mut self) -> i32 {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => 2,
-            _ = self.sigterm.recv() => 15,
-            _ = self.sighup.recv() => 1,
-        }
-    }
-}
-
-async fn terminating_signal() -> Result<i32> {
-    Ok(TerminatingSignals::install()?.wait().await)
-}
-
 async fn dispatch_step_cancellable(
     client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
     job_id: u32,
@@ -1216,19 +1177,16 @@ async fn dispatch_step_cancellable(
         return dispatch_step(client, job_id, params).await;
     }
     let mut abandon_client = client.clone();
+    let mut signals = Signals::all()?;
     tokio::select! {
         result = dispatch_step(client, job_id, params) => result,
-        signo = terminating_signal() => {
-            let signo = signo?;
+        signal = signals.next() => {
             if let Some(waiting) = step_to_abandon(params.waiting_step.load(Ordering::SeqCst)) {
                 abandon_step(&mut abandon_client, job_id, waiting, params.user).await;
             }
-            if signo == 2 {
-                eprintln!("\nsrun: step interrupted");
-            } else {
-                eprintln!("\nsrun: step terminated");
-            }
-            std::process::exit(128 + signo);
+            let how = if signal == 2 { "interrupted" } else { "terminated" };
+            eprintln!("\nsrun: step {how}");
+            std::process::exit(interrupt::exit_status(signal));
         }
     }
 }
@@ -1259,13 +1217,13 @@ async fn run_standalone_srun(
         job_spec.memory_per_gpu_mb,
     )
     .await?;
-    let submit_resp = client
-        .submit_job(SubmitJobRequest {
-            spec: Some(job_spec),
-        })
-        .await
-        .context("job submission failed")?
-        .into_inner();
+    // From before the submission, so that no signal can leave the job behind.
+    let mut signals = Signals::all()?;
+    let submission = client.submit_job(SubmitJobRequest {
+        spec: Some(job_spec),
+    });
+    let submit_resp = signals.or_exit(submission).await;
+    let submit_resp = submit_resp.context("job submission failed")?.into_inner();
     for warning in &submit_resp.warnings {
         eprintln!("srun: warning: {warning}");
     }
@@ -1273,7 +1231,16 @@ async fn run_standalone_srun(
 
     eprintln!("srun: Pending job allocation {}...", job_id);
 
-    let ctrl_c_handle = install_ctrl_c_cancel(client.clone(), job_id, submit_user.clone());
+    // Also while the command runs. A raw-mode session sends a typed Ctrl-C to the remote terminal
+    // as a byte, so a SIGINT comes only from outside one.
+    let _interrupt = CancelsJob::on(
+        signals,
+        client.clone(),
+        args.controller.clone(),
+        job_id,
+        submit_user.clone(),
+        "srun",
+    );
 
     let running =
         job_runtime::wait_for_start(&mut client, &args.controller, job_id, "srun").await?;
@@ -1295,7 +1262,6 @@ async fn run_standalone_srun(
     );
 
     if args.pty {
-        ctrl_c_handle.abort();
         eprintln!("srun: opening interactive session on {}", running.nodelist);
         let result = run_interactive_pty(
             &mut client,
@@ -4832,27 +4798,6 @@ mod tests {
         );
         assert!(err.to_string().contains("controller unreachable"));
         assert!(capture.cancelled_step_calls().is_empty());
-    }
-
-    // Registration is synchronous, so the real signal can be raised right
-    // after `install()` returns with no window where the default disposition
-    // (process termination) could still apply. Serialized against its SIGHUP
-    // twin: both raise a real, process-wide signal, which every listener for
-    // that signal kind in the process observes, not just the raising test's.
-    #[tokio::test]
-    #[serial(terminating_signals)]
-    async fn terminating_signals_reports_sigterm() {
-        let mut signals = TerminatingSignals::install().expect("install signal handlers");
-        nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).expect("raise SIGTERM");
-        assert_eq!(signals.wait().await, 15);
-    }
-
-    #[tokio::test]
-    #[serial(terminating_signals)]
-    async fn terminating_signals_reports_sighup() {
-        let mut signals = TerminatingSignals::install().expect("install signal handlers");
-        nix::sys::signal::raise(nix::sys::signal::Signal::SIGHUP).expect("raise SIGHUP");
-        assert_eq!(signals.wait().await, 1);
     }
 
     /// A step left runnable by a busy refusal is closed when srun gives up on it.

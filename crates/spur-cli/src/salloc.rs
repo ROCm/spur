@@ -4,6 +4,7 @@
 use crate::clap_exit::usage_error;
 use crate::export_env::without_credentials;
 use crate::input_env::{self, SALLOC};
+use crate::interrupt::{CancelsJob, Signals};
 use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
 use crate::job_runtime;
 use crate::opt_source::{self, Source, Sources};
@@ -102,12 +103,13 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     .await?;
     crate::capability::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
 
-    let response = client
-        .submit_job(SubmitJobRequest {
-            spec: Some(job_spec),
-        })
-        .await
-        .context("job submission failed")?;
+    // From before the submission, so that no signal can leave the job behind.
+    let mut signals = Signals::all()?;
+    let submission = client.submit_job(SubmitJobRequest {
+        spec: Some(job_spec),
+    });
+    let response = signals.or_exit(submission).await;
+    let response = response.context("job submission failed")?;
 
     let response = response.into_inner();
     for warning in &response.warnings {
@@ -116,8 +118,12 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let job_id = response.job_id;
     eprintln!("salloc: Pending job allocation {}...", job_id);
 
-    crate::interactive::install_ctrl_c_cancel(
+    // Also while the shell runs. A raw-mode session sends a typed Ctrl-C to the remote shell as a
+    // byte, so a SIGINT comes only from outside one.
+    let _interrupt = CancelsJob::on(
+        signals,
         client.clone(),
+        controller.clone(),
         job_id,
         submit_user.clone(),
         "salloc",
@@ -126,16 +132,7 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let start = job_runtime::wait_for_start(&mut client, &controller, job_id, "salloc");
     let Ok(job_info) = tokio::time::timeout(START_TIMEOUT, start).await else {
         eprintln!("salloc: timed out waiting for job {job_id} to start");
-        let cancel_user =
-            crate::interactive::resolve_job_owner_for_cancel(&mut client, job_id, &submit_user)
-                .await;
-        let _ = client
-            .cancel_job(CancelJobRequest {
-                job_id,
-                signal: 0,
-                user: cancel_user,
-            })
-            .await;
+        job_runtime::cancel(&mut client, &controller, job_id, &submit_user, "salloc").await;
         std::process::exit(1);
     };
     let job_info = job_info?;
@@ -161,9 +158,6 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     );
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    // The cancel handler stays armed in both modes: a raw-mode session sends a
-    // typed Ctrl-C to the remote shell as a byte, so only a SIGINT outside one
-    // (session setup, reconnects, no controlling terminal) cancels the allocation.
     let exit_code = if interactive_step {
         run_shell_on_node(&mut client, job_id, &owner, &shell).await
     } else {

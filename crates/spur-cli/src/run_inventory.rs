@@ -6,11 +6,16 @@
 //! a process of its own.
 
 use std::net::SocketAddr;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
+use std::time::Duration;
 
+use nix::sys::signal::Signal::{self, SIGHUP, SIGINT, SIGTERM};
+use nix::unistd::Pid;
 use spur_proto::proto::{JobInfo, JobState, RunStepResponse};
 use tonic::Code;
 
+use crate::mock_agent::{self, ScriptedSession};
 use crate::mock_controller::{self, StepCapture};
 use crate::snapshot;
 
@@ -28,11 +33,32 @@ struct Run {
     history: Vec<Answer>,
     /// The exit status of the shell that salloc starts, or of the step that srun runs.
     inner: i32,
+    interrupt: Option<Interrupt>,
+}
+
+enum Interrupt {
+    /// Before the command knows the number of its job.
+    Submitting(Signal),
+    /// While the job waits for its nodes, or sbatch for the job.
+    Waiting(Signal),
+    /// While the shell, the command or the step runs.
+    Running(Signal),
+}
+
+impl Interrupt {
+    fn signal(&self) -> Signal {
+        match self {
+            Self::Submitting(signal) | Self::Waiting(signal) | Self::Running(signal) => *signal,
+        }
+    }
 }
 
 const SBATCH: &[&str] = &["sbatch", "--wait", "--wrap=true"];
 const SALLOC: &[&str] = &["salloc"];
 const SRUN: &[&str] = &["srun", "hostname"];
+const PTY: &[&str] = &["srun", "--pty", "bash"];
+const SHELL_ON_NODE: &[&str] = &["salloc", "--interactive-step"];
+const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
 const IN_A_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "42")];
 
 fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answer; N]) -> Run {
@@ -42,6 +68,7 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
         what,
         history: history.into(),
         inner: 0,
+        interrupt: None,
     }
 }
 
@@ -53,9 +80,15 @@ impl Run {
     fn env(self, env: &'static [(&'static str, &'static str)]) -> Self {
         Self { env, ..self }
     }
+
+    fn interrupt(self, interrupt: Interrupt) -> Self {
+        let interrupt = Some(interrupt);
+        Self { interrupt, ..self }
+    }
 }
 
 fn runs() -> Vec<Run> {
+    use Interrupt::{Running, Submitting, Waiting};
     use JobState::*;
     let queued = || waiting("Resources");
     let running = || job(JobRunning, 0);
@@ -149,6 +182,32 @@ fn runs() -> Vec<Run> {
         run(SRUN, "a step that exits with 7", [running()])
             .env(IN_A_JOB)
             .inner(7),
+        run(SHELL_ON_NODE, "a shell that exits with 3", [running()]).inner(3),
+        run(PTY, "a command that exits with 7", [running()]).inner(7),
+        run(PTY, "a step that exits with 7", [running()])
+            .env(IN_A_JOB)
+            .inner(7),
+        run(SBATCH, "SIGINT while it waits", [running()]).interrupt(Waiting(SIGINT)),
+        run(SBATCH, "SIGTERM while it waits", [running()]).interrupt(Waiting(SIGTERM)),
+        run(SALLOC, "SIGTERM while it submits the job", []).interrupt(Submitting(SIGTERM)),
+        run(SALLOC, "SIGINT while the job waits", [queued()]).interrupt(Waiting(SIGINT)),
+        run(SALLOC, "SIGTERM while the job waits", [queued()]).interrupt(Waiting(SIGTERM)),
+        run(SALLOC, "SIGHUP while the job waits", [queued()]).interrupt(Waiting(SIGHUP)),
+        run(SALLOC, "SIGHUP while the shell runs", [running()]).interrupt(Running(SIGHUP)),
+        run(SRUN, "SIGINT while the job waits", [queued()]).interrupt(Waiting(SIGINT)),
+        run(SRUN, "SIGTERM while the job waits", [queued()]).interrupt(Waiting(SIGTERM)),
+        run(SRUN, "SIGHUP while the job waits", [queued()]).interrupt(Waiting(SIGHUP)),
+        run(SRUN, "SIGTERM while the command runs", [running()]).interrupt(Running(SIGTERM)),
+        run(PTY, "SIGTERM while the command runs", [running()]).interrupt(Running(SIGTERM)),
+        run(
+            NOHUP_SRUN,
+            "SIGHUP while the job waits",
+            [queued(), queued(), queued(), running()],
+        )
+        .interrupt(Waiting(SIGHUP)),
+        run(SRUN, "SIGTERM while a step runs", [running()])
+            .env(IN_A_JOB)
+            .interrupt(Running(SIGTERM)),
     ]
 }
 
@@ -187,15 +246,37 @@ async fn transcript(run: Run) -> String {
         exit_code: run.inner,
         ..Default::default()
     });
+    if matches!(run.interrupt, Some(Interrupt::Submitting(_))) {
+        capture.hang_submit_job();
+    }
+    let busy = matches!(run.interrupt, Some(Interrupt::Running(_)));
+    let _never_ends = busy.then(|| capture.gate_next_run_step());
+    let (agent, sessions) = mock_agent::spawn().await;
+    capture.set_create_step_node_addr(agent.to_string());
+    sessions.script_sessions(vec![match busy {
+        true => ScriptedSession::Open,
+        false => ScriptedSession::Exit(run.inner),
+    }]);
     let dir = tempfile::tempdir().expect("a directory");
     let shell = dir.path().join("shell");
-    std::fs::write(&shell, format!("#!/bin/sh\nexit {}\n", run.inner)).expect("a shell");
+    let pause = if busy { "sleep 1" } else { "" };
+    let script = format!("#!/bin/sh\n{pause}\nexit {}\n", run.inner);
+    std::fs::write(&shell, script).expect("a shell");
     let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(&shell, executable).expect("executable");
 
     let mut command = command(run.argv, controller);
     command.env("SHELL", &shell).envs(run.env.iter().copied());
-    let output = command.output().await.expect("the command runs");
+    let process = command.stderr(Stdio::piped()).spawn().expect("a process");
+    if let Some(interrupt) = run.interrupt {
+        let pid = Pid::from_raw(process.id().expect("a pid") as i32);
+        let is_pty = run.argv.contains(&"--pty");
+        while !reached(&interrupt, &capture) || is_pty && busy && sessions.session_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        nix::sys::signal::kill(pid, interrupt.signal()).expect("a running process");
+    }
+    let output = process.wait_with_output().await.expect("the process ends");
     let stderr = String::from_utf8(output.stderr).expect("UTF-8");
     // Of an error only its first line: the rest has the headers of the reply, with the time.
     let said = |line: &&str| {
@@ -203,14 +284,28 @@ async fn transcript(run: Run) -> String {
         speakers.iter().any(|speaker| line.starts_with(speaker))
     };
     let lines = stderr.lines().filter(said).map(str::to_owned);
-    let status = output.status.code().expect("an exit status");
+    let end = match output.status.signal() {
+        Some(signal) => format!("killed by signal {signal}"),
+        None => format!("exit {}", output.status.code().unwrap_or_default()),
+    };
     let text = lines
         .chain(requests(&capture))
         .map(|line| format!("    {line}\n"))
         .collect::<String>();
     let argv = run.argv.join(" ");
     let env: String = run.env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
-    format!("{env}{argv} | {}\n{text}    exit {status}\n", run.what)
+    format!("{env}{argv} | {}\n{text}    {end}\n", run.what)
+}
+
+fn reached(interrupt: &Interrupt, capture: &StepCapture) -> bool {
+    match interrupt {
+        Interrupt::Submitting(_) => capture.submit_job_calls() > 0,
+        Interrupt::Waiting(_) => capture.get_job_calls() > 1,
+        // A shell shows itself by nothing but the keepalive that starts with it.
+        Interrupt::Running(_) => {
+            capture.run_step_calls() > 0 || !capture.keepalive_peers().is_empty()
+        }
+    }
 }
 
 /// What ended a job or a step, in the order of the kinds of request.
@@ -227,8 +322,15 @@ fn requests(capture: &StepCapture) -> Vec<String> {
 
 /// `argv` as a process that knows only `controller`: this test binary, running only [`child`].
 fn command(argv: &[&str], controller: SocketAddr) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(std::env::current_exe().expect("a path"));
+    let this = std::env::current_exe().expect("a path");
+    let mut command = tokio::process::Command::new("/bin/sh");
+    let (nohup, argv) = match argv {
+        ["nohup", argv @ ..] => ("trap '' HUP; ", argv),
+        argv => ("", argv),
+    };
     command
+        .args(["-c", &format!("{nohup}exec \"$0\" \"$@\"")])
+        .arg(this)
         .args([
             "--exact",
             "run_inventory::child",
@@ -245,6 +347,7 @@ fn command(argv: &[&str], controller: SocketAddr) -> tokio::process::Command {
         .env("HOME", "/nonexistent")
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .kill_on_drop(true);
     command
 }

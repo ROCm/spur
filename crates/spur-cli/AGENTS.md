@@ -104,6 +104,10 @@ General CLI > env > defaults ordering is in
   letter/name registered in one needs the other (tests assert every header
   has a render arm).
 
+- Once a command has caught a signal, the signal's default action never comes back, so a
+  dropped `interrupt::Signals` leaves a process that ignores SIGTERM. Keep a `CancelsJob` for
+  as long as the command lives.
+
 ## Security
 
 - `privilege.rs` (root or `sudo`/`wheel` for reservations) is a UX check only;
