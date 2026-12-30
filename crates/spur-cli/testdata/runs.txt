@@ -157,9 +157,6 @@ SPUR_JOB_ID=42 srun hostname | a step with hooks
     $ prolog job=42
     $ epilog job=42
     exit 0
-srun --jobid=42 --overlap bash | a command in another user's job
-    > InteractiveSession in the job's environment
-    exit 0
 SPUR_JOB_ID=42 srun --immediate hostname | a step with hooks that finds no room in time
     srun: Job 42 step creation temporarily disabled, retrying (Requested nodes are busy)
     Error: step 42.4242 did not start within 1s (--immediate)
@@ -167,6 +164,9 @@ SPUR_JOB_ID=42 srun --immediate hostname | a step with hooks that finds no room 
     $ epilog job=42
     > CompleteJobStep step=4242 cancelled
     exit 1
+srun --jobid=42 --overlap bash | a command in another user's job
+    > InteractiveSession in the job's environment
+    exit 0
 SPUR_JOB_ID=7 srun --jobid=42 --overlap bash | a command with hooks, from another job
     $ prolog job=42
     $ epilog job=42
