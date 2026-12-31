@@ -80,8 +80,9 @@ they share the WAL schema.
   (`node_off_limits_for_health`); down, drained, and not-responding nodes are
   skipped.
 - K8s virtual nodes are never checked, since their agent refuses a job that has
-  no SpurJob. The pass cancels a check that an older controller left on one, and
-  resumes one that was drained for a check without waiting for it to empty.
+  no SpurJob. A check that an older controller left on one does not count toward
+  `max_unavailable`, and one drained for a check is resumed without waiting for
+  it to empty.
 
 ## K8s operator deployment
 

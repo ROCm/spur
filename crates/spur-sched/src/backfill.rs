@@ -675,7 +675,7 @@ impl BackfillScheduler {
         };
 
         if placement
-            .listed_node_refusal(nodes, reservations, now)
+            .listed_node_refusal(nodes, reservations, now, &required)
             .is_some()
             || placement.additive_listed_node_unavailable(
                 nodes.iter(),

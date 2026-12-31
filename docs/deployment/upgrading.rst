@@ -33,9 +33,10 @@ those of an operator that is not upgraded yet.
 
 ``[health]`` checks no longer go to these nodes. They never ran there, but each
 such node took a place under ``max_unavailable``, and one that stayed busy for
-``max_wait_secs`` was drained. The controller cancels the checks that are still
-waiting there and puts a node drained for one back in service. A percentage in
-``max_unavailable`` now counts native nodes only.
+``max_wait_secs`` was drained. A node drained for that reason goes back in
+service. A check that is still waiting there no longer takes a place; remove it
+from the queue with ``scancel`` (its name is ``_spur-health.<number>.<node>``). A
+percentage in ``max_unavailable`` now counts native nodes only.
 
 Nodes of a Kubernetes cluster job
 ---------------------------------

@@ -200,18 +200,21 @@ impl<'a> NodePlacement<'a> {
             .find_map(|node| self.job.spec.node_refusal(node))
     }
 
-    /// [`refusal_among`](Self::refusal_among) the nodes that an additive `--nodelist` names. Such a
-    /// job cannot start: placing it on other nodes would silently drop the one it asked for.
+    /// [`refusal_among`](Self::refusal_among) the big enough nodes that an additive `--nodelist` names.
+    /// Such a job cannot start: placing it on other nodes would silently drop the one it asked for.
     pub fn listed_node_refusal<'n>(
         &self,
         nodes: impl IntoIterator<Item = &'n Node>,
         reservations: &[Reservation],
         now: DateTime<Utc>,
+        required: &spur_core::resource::ResourceRequest,
     ) -> Option<NodeRefusal> {
         if !self.nodelist_is_additive() {
             return None;
         }
-        let listed = nodes.into_iter().filter(|node| self.is_listed(&node.name));
+        let listed = nodes
+            .into_iter()
+            .filter(|node| self.is_listed(&node.name) && node.can_ever_satisfy(required));
         self.refusal_among(listed, reservations, now)
     }
 
@@ -780,14 +783,25 @@ mod tests {
     fn a_job_cannot_do_without_a_node_that_an_additive_list_names() {
         let mut elsewhere = virtual_node("k2");
         elsewhere.partitions = vec!["other".into()];
-        let nodes = [virtual_node("k1"), elsewhere, node("n1"), node("n2")];
+        let mut too_small = virtual_node("k3");
+        too_small.total_resources.cpus = 1;
+        let nodes = [
+            virtual_node("k1"),
+            elsewhere,
+            too_small,
+            node("n1"),
+            node("n2"),
+        ];
         let refusal = |nodelist: &str, num_nodes| {
             let job = salloc(JobSpec {
                 nodelist: Some(nodelist.into()),
                 num_nodes,
+                num_tasks: num_nodes,
+                cpus_per_task: 4,
                 ..base_spec()
             });
-            NodePlacement::new(&job).listed_node_refusal(&nodes, &[], Utc::now())
+            let required = crate::backfill::job_resource_request(&job);
+            NodePlacement::new(&job).listed_node_refusal(&nodes, &[], Utc::now(), &required)
         };
         assert_eq!(
             refusal("k1", 2),
@@ -795,7 +809,9 @@ mod tests {
         );
         assert_eq!(refusal("n1", 2), None);
         assert_eq!(refusal("k1,n1", 1), None, "a pool can do without k1");
-        assert_eq!(refusal("k2", 2), None, "the partition leaves k2 out anyway");
+        for left_out_anyway in ["k2", "k3"] {
+            assert_eq!(refusal(left_out_anyway, 2), None, "{left_out_anyway}");
+        }
     }
 
     #[test]

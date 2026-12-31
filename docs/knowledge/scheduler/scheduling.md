@@ -31,21 +31,22 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
 - `NodePlacement` (`node_match.rs`) checks name filters, partition membership (OR), features
   (AND), reservation access, then runtime state. Jobs without a matching, authorized
   `--reservation` cannot use a node inside an active reservation.
-- **Nodes that cannot run a job:** the scheduler decides this only in `JobSpec::node_refusal`
-  (`node_eligibility.rs`), whose text is the reason the user reads. A K8s virtual node refuses every
-  job but a SpurJob, because the operator's agent looks up the SpurJob behind each launch: a script
-  or an allocation by its launch kind, any other command by `JobSpec.origin`. An unset origin is not
-  refused (`crates/spur-core/AGENTS.md`). A node without `CAP_K8S_JOB_CLUSTER` refuses a Kubernetes
-  cluster job. Dispatch alone still checks for agents that cannot mount a tmpfs
-  (`require_tmpfs_support`).
+- **Nodes that cannot run a job** are named by `JobSpec::node_refusal` (`node_eligibility.rs`),
+  whose text is the reason the user reads. A K8s virtual node refuses every job but a SpurJob,
+  because the operator's agent looks up the SpurJob behind each launch: a script or an allocation by
+  its launch kind, any other command by `JobSpec.origin`. An unset origin is not refused
+  (`crates/spur-core/AGENTS.md`). A node without `CAP_K8S_JOB_CLUSTER` refuses a Kubernetes cluster
+  job. Two checks stay outside it: `without_misplacing_agents()`, which only placement and the
+  victim search apply, and `require_tmpfs_support`, which only dispatch does.
 - Answer any new question about a job's nodes with `NodePlacement::could_use()`, which adds the
   refusal to the name, partition and feature filters. Leaving it out goes wrong quietly: an
   admission credit on a refusing node becomes a node list the job can never start on, and a victim
   trial that finds one usable evicts jobs for nothing.
 - A job with too few other nodes, those on dispatch cooldown included, waits as `BadConstraints`
   with the refusal's text (`refusal_among()`), and submit rejects a `--nodelist` that leaves too few
-  native nodes (`validate_native_nodelist`). An additive list that names a refusing node holds the job
-  (`listed_node_refusal()`), since that node can register after the submit.
+  native nodes (`validate_native_nodelist`). An additive list holds the job while it names a node
+  that refuses it but would suit it otherwise (`listed_node_refusal()`): that node can register
+  after the submit.
 - Backfill gates on `matches_for_reservation()`, which admits busy-but-up nodes as future
   candidates. Plain `matches()` (idle check for exclusive jobs) feeds the pending-reason
   classifier only.

@@ -4251,9 +4251,15 @@ impl ClusterManager {
         // node (e.g. a fast GPU probe + a slow fabric probe) are not counted
         // twice: the node is already exclusively occupied by the first check, so
         // a second check for it doesn't widen the blast radius.
-        let native_nodes = nodes.iter().filter(|n| !n.is_kubernetes()).count();
-        let cap = config.health.concurrency_cap(native_nodes);
+        let native: HashSet<&str> = nodes
+            .iter()
+            .filter(|n| !n.is_kubernetes())
+            .map(|n| n.name.as_str())
+            .collect();
+        let cap = config.health.concurrency_cap(native.len());
         let mut active_nodes: HashSet<String> = self.health_active_node_names();
+        // A check that an older controller sent to a virtual node can wait there for good.
+        active_nodes.retain(|name| native.contains(name.as_str()));
 
         for (idx, check) in config.health.checks.iter().enumerate() {
             // Multi-node checks are rejected at config load (topology-aware
@@ -4283,13 +4289,6 @@ impl ClusterManager {
                             self.scheduler_notify.notify_one();
                         }
                     }
-                    continue;
-                }
-
-                // A virtual node's agent refuses a job that has no SpurJob, so a check would
-                // wait there, and count as activity, for good. Older controllers sent some.
-                if node.is_kubernetes() {
-                    self.cancel_waiting_health_job(idx, &node.name);
                     continue;
                 }
 
@@ -4356,15 +4355,6 @@ impl ClusterManager {
             .cloned()
     }
 
-    fn cancel_waiting_health_job(&self, idx: usize, node: &str) {
-        let Some(check) = self.pending_health_job(idx, node) else {
-            return;
-        };
-        if let Err(e) = self.cancel_job_as_system(check.job_id) {
-            warn!(job_id = check.job_id, node, error = %e, "failed to cancel a health check that cannot run");
-        }
-    }
-
     /// How many distinct nodes currently have a non-terminal health-check job
     /// (pending or running). Read from the durable job store so the cap holds
     /// across a failover. A force-drained node still has its pending check, so
@@ -4387,9 +4377,11 @@ impl ClusterManager {
     /// one already drained (by an operator or a failed check), is off-limits —
     /// a failed check's drain is sticky until an operator resumes the node. So
     /// is a not-responding one: its check could not be placed, and a pending one
-    /// would only age into a force-drain of a node the leader cannot hear.
+    /// would only age into a force-drain of a node the leader cannot hear. A
+    /// Kubernetes virtual node could never run its check: no SpurJob is behind it.
     fn node_off_limits_for_health(&self, node: &Node) -> bool {
-        node.not_responding
+        node.is_kubernetes()
+            || node.not_responding
             || !matches!(
                 node.state,
                 NodeState::Idle | NodeState::Allocated | NodeState::Mixed
@@ -9193,14 +9185,6 @@ impl ClusterManager {
 
             let needed = (job.spec.num_nodes as usize).max(1);
 
-            if let Some(refusal) =
-                placement.listed_node_refusal(cluster_state.nodes, cluster_state.reservations, now)
-            {
-                job_entry
-                    .set_pending_reason_desc(PendingReason::BadConstraints, refusal.to_string());
-                continue;
-            }
-
             let eligible: Vec<&spur_core::node::Node> = cluster_state
                 .nodes
                 .iter()
@@ -9208,6 +9192,16 @@ impl ClusterManager {
                 .collect();
 
             let required = spur_sched::backfill::job_resource_request(job);
+            if let Some(refusal) = placement.listed_node_refusal(
+                cluster_state.nodes,
+                cluster_state.reservations,
+                now,
+                &required,
+            ) {
+                job_entry
+                    .set_pending_reason_desc(PendingReason::BadConstraints, refusal.to_string());
+                continue;
+            }
             if placement.additive_listed_node_unavailable(
                 eligible.iter().copied(),
                 cluster_state.reservations,
@@ -18328,9 +18322,10 @@ state = "UP"
         }
     }
 
-    /// What a controller that still checked virtual nodes can leave behind.
+    /// A controller that still checked virtual nodes can leave a check waiting on one, also one that
+    /// is no longer configured, and can have drained one for a check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_health_pass_frees_virtual_nodes_from_older_checks() {
+    async fn older_health_checks_of_virtual_nodes_hold_nothing_up() {
         let dir = TempDir::new().unwrap();
         let check = health_check("/bin/true", 300);
         let mut config = config_with_checks(vec![check.clone()]);
@@ -18340,9 +18335,10 @@ state = "UP"
         for name in ["k1", "k2"] {
             register_virtual_node(&cm, name, 8, 16000);
         }
-        let waiting = cm
-            .submit_health_job(0, &check, &cm.get_node("k1").unwrap())
-            .unwrap();
+        let k1 = cm.get_node("k1").unwrap();
+        for idx in [0, 1] {
+            cm.submit_health_job(idx, &check, &k1).unwrap();
+        }
         run_on(&cm, basic_spec("long"), "k2");
         let reason = format!("{HEALTH_FORCE_DRAIN_PREFIX}running overdue check /bin/true");
         cm.drain_node("k2", Some(reason), None).unwrap();
@@ -18352,13 +18348,11 @@ state = "UP"
         });
 
         cm.run_node_health_pass();
+        wait_for("n1 checked", || cm.pending_health_job(0, "n1").is_some());
         wait_for("k2 back in service beside its job", || {
             cm.get_node("k2")
                 .is_some_and(|n| matches!(n.state, NodeState::Mixed | NodeState::Allocated))
         });
-        settle(&cm, waiting, JobState::Cancelled);
-        cm.run_node_health_pass();
-        wait_for("n1 checked", || cm.pending_health_job(0, "n1").is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
