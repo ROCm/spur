@@ -162,6 +162,7 @@ fn runs() -> Vec<Run> {
     ];
     // A look that fails asks again over a new connection, so it takes two answers.
     let refused = || Err(Code::Unauthenticated);
+    let full = || Err(Code::ResourceExhausted);
     let restart = || {
         let refused = [refused(), refused(), refused(), refused()];
         let [first, second, third, fourth] = refused;
@@ -241,6 +242,11 @@ fn runs() -> Vec<Run> {
             restart(),
         ),
         run(SALLOC, "a job the controller does not know", unknown()),
+        run(
+            SALLOC,
+            "a controller that refuses to show the job",
+            [queued(), full(), full(), full(), full(), running()],
+        ),
         run(
             SALLOC,
             "a job that ends before the shell",

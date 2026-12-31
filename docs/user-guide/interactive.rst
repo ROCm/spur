@@ -543,8 +543,9 @@ Surviving a Controller Restart
 ------------------------------
 
 ``srun``, ``salloc`` and ``sbatch --wait`` keep waiting for their job while no
-controller answers, and say so once. When the shell or command ends, they try for
-up to ten seconds to give the job back.
+controller answers, and say so once. If one answers but refuses to show the job,
+they stop, and ``srun`` and ``salloc`` cancel it. When the shell or command ends,
+they try for up to ten seconds to give the job back.
 
 Buffered ``srun`` steps, including steps inside ``sbatch`` scripts and
 multi-node ``mpirun`` daemon placement, survive a controller restart while

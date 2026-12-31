@@ -82,6 +82,13 @@ salloc | a job the controller does not know
     salloc: Pending job allocation 42...
     Error: cannot follow job 42: mock get_job failure
     exit 1
+salloc | a controller that refuses to show the job
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    Error: cannot follow job 42: mock get_job failure
+    > CancelJob signal=0 user=alice
+    exit 1
 salloc | a job that ends before the shell
     salloc: Pending job allocation 42...
     salloc: Nodes n[1-2] are ready for job 42

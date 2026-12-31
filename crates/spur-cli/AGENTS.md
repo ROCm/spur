@@ -36,7 +36,9 @@ Kind-dependent decisions follow the launch-kind rule in
   through `job_runtime::ask`. A connection does not outlive its controller: after a restart,
   native auth refuses the credentials that were minted for the old one, so a plain client would
   never recover. Waits go through `job_runtime`, which also believes that a job ended other than
-  COMPLETED, or that the controller does not know it, only when it sees it twice.
+  COMPLETED, or that the controller does not know it, only when it sees it twice. Which errors
+  are worth asking again is `spur_proto::controller_rpc_retryable`'s choice, and
+  `Unauthenticated` besides, for a credential service that restarts.
 - A command that has a job or a step to give back must not die on the way there: import
   `interrupt::eprintln` (the standard one panics when the terminal is gone), and record an open
   step in `OpenStep`, inside `or_give_up_step`.

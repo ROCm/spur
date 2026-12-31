@@ -7,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
     CancelJobRequest, CompleteJobRequest, CompleteJobStepRequest, GetJobRequest, JobInfo, JobState,
@@ -104,7 +104,15 @@ pub(crate) async fn wait_for_start(
     let mut watch = Watch::new(client, controllers, job_id, tool);
     let mut reason = String::new();
     loop {
-        let (state, job) = watch.next().await?;
+        let (state, job) = match watch.next().await {
+            Ok(news) => news,
+            Err(status) => {
+                if status.code() != Code::NotFound {
+                    withdraw(watch.client, controllers, job_id, submit_user, tool).await;
+                }
+                return Err(cannot_follow(job_id, &status));
+            }
+        };
         if let Some(ended) = Ended::of(state, &job) {
             bail!("job {job_id} {ended} before it started");
         }
@@ -123,8 +131,7 @@ pub(crate) async fn wait_for_start(
         // A job keeps waiting for its nodes to be prepared once it has them. And only an answer
         // counts: while no controller gives one, the job could not be cancelled.
         if limit.is_over() && job.nodelist.is_empty() {
-            eprintln!("{tool}: cancelling job {job_id}...");
-            cancel(watch.client, controllers, job_id, submit_user, tool).await;
+            withdraw(watch.client, controllers, job_id, submit_user, tool).await;
             bail!("job {job_id} {limit}");
         }
     }
@@ -138,11 +145,28 @@ pub(crate) async fn wait_for_end(
 ) -> Result<Ended> {
     let mut watch = Watch::new(client, controllers, job_id, tool);
     loop {
-        let (state, job) = watch.next().await?;
+        let news = watch.next().await;
+        let (state, job) = news.map_err(|status| cannot_follow(job_id, &status))?;
         if let Some(ended) = Ended::of(state, &job) {
             return Ok(ended);
         }
     }
+}
+
+/// Cancels a job that would otherwise start with nobody waiting for it.
+async fn withdraw(
+    client: &mut Controller,
+    controllers: &str,
+    job_id: u32,
+    submit_user: &str,
+    tool: &str,
+) {
+    eprintln!("{tool}: cancelling job {job_id}...");
+    cancel(client, controllers, job_id, submit_user, tool).await;
+}
+
+fn cannot_follow(job_id: u32, status: &Status) -> anyhow::Error {
+    anyhow!("cannot follow job {job_id}: {}", status.message())
 }
 
 /// Looks at a job once a second.
@@ -178,7 +202,7 @@ impl<'a> Watch<'a> {
 
     /// Bad news has to show twice. A requeue takes the job through FAILED on its way back to
     /// PENDING, and a controller that was just elected may not know the job yet.
-    async fn next(&mut self) -> Result<(JobState, JobInfo)> {
+    async fn next(&mut self) -> Result<(JobState, JobInfo), Status> {
         loop {
             self.ticks.tick().await;
             let Some(news) = self.look().await.transpose() else {
@@ -197,7 +221,7 @@ impl<'a> Watch<'a> {
     }
 
     /// `None` while no controller answers, or if this version cannot read the answer.
-    async fn look(&mut self) -> Result<Option<(JobState, JobInfo)>> {
+    async fn look(&mut self) -> Result<Option<(JobState, JobInfo)>, Status> {
         let job_id = self.job_id;
         let look =
             |mut client: Controller| async move { client.get_job(GetJobRequest { job_id }).await };
@@ -209,7 +233,7 @@ impl<'a> Watch<'a> {
             Err(status) => status,
         };
         if is_final(&status) {
-            bail!("cannot follow job {job_id}: {}", status.message());
+            return Err(status);
         }
         self.warn_of_lost_controller(&status);
         Ok(None)
@@ -414,17 +438,10 @@ where
     Err(failure)
 }
 
-/// Whether the status is an answer rather than a failure to get one. `Unauthenticated` is not: the
-/// service that mints our credentials may be restarting.
+/// Whether the status is an answer rather than a failure to get one. `Unauthenticated` is not one
+/// either: the service that mints our credentials may be restarting.
 fn is_final(status: &Status) -> bool {
-    matches!(
-        status.code(),
-        Code::NotFound
-            | Code::PermissionDenied
-            | Code::FailedPrecondition
-            | Code::InvalidArgument
-            | Code::Unimplemented
-    )
+    !spur_proto::controller_rpc_retryable(status) && status.code() != Code::Unauthenticated
 }
 
 /// The configured controllers in order. An empty list still yields the raw string, so that the
