@@ -5010,16 +5010,49 @@ fn step_reply(outcome: crate::step_completion::StepOutcome) -> (i32, bool) {
     (exit_code, oom_killed)
 }
 
-/// Builds a fresh interactive step's process environment, in the same
-/// precedence the old direct-fork paths used: a `TERM` default, the job's own
-/// session, its `SPUR_JOB_ID`/`SLURM_JOB_ID`, then host or fresh-container
-/// identity vars — later layers win so a fresh container's own GPU/identity
-/// vars are never shadowed by the parent session's.
+/// What a session starts from: the user's variables from its client, and what Spur decides from the
+/// job. In a container, whose programs are not where the client's PATH says, and for an operator,
+/// whose tokens the job's user could read, all of it comes from the job.
+fn session_environment(
+    init: &InitSession,
+    identity: Option<&spur_core::auth::Identity>,
+    owner: &str,
+    entry: &crate::job_entry::JobEntry,
+    job: HashMap<String, String>,
+    controller_addr: &str,
+) -> HashMap<String, String> {
+    let sender = identity.map_or(init.user.as_str(), |identity| identity.user.as_str());
+    let in_container = entry.container != crate::job_entry::JobContainer::None;
+    // An older client sends nothing.
+    let only_job = init.env.is_empty() || sender != owner || in_container;
+    // The script of a cluster job is pointed at its cluster.
+    let cluster_job = job.contains_key("SPUR_K8S_NAME");
+    let of_job = |name: &str| {
+        only_job
+            || spur_core::spur_env::is_written_by_spur(name)
+            || spur_core::task_launch::is_gpu_selector(name)
+            || spur_devices::inject::is_nic_env_key(name)
+            || name == "KUBECONFIG" && cluster_job
+    };
+    let client = init.env.clone().into_iter();
+    let client = client.filter(|(name, _)| !of_job(name));
+    let job = job.into_iter().filter(|(name, _)| of_job(name));
+    let mut environment: HashMap<_, _> = client.chain(job).collect();
+    environment
+        .entry("SPUR_CONTROLLER_ADDR".into())
+        .or_insert_with(|| controller_addr.to_owned());
+    environment
+}
+
+/// The process environment of a fresh interactive step. Later layers win, so nothing in the
+/// [`session_environment`] hides the job's identity, a fresh container's GPUs and identity, or
+/// that the job has no GPUs.
 fn interactive_step_environment(
-    session_env: Vec<(String, String)>,
+    session_env: HashMap<String, String>,
     job_env_vars: Vec<(String, String)>,
     host_identity_env: Option<HashMap<String, String>>,
     fresh_container_env: Option<HashMap<String, String>>,
+    allocated_gpus: &[u64],
 ) -> HashMap<String, String> {
     let mut environment: HashMap<String, String> =
         [("TERM".to_string(), "xterm-256color".to_string())].into();
@@ -5031,6 +5064,7 @@ fn interactive_step_environment(
     if let Some(fresh) = fresh_container_env {
         environment.extend(fresh);
     }
+    maybe_deny_gpu_env(&mut environment, allocated_gpus);
     environment
 }
 
@@ -6229,8 +6263,7 @@ impl AgentService {
             crate::step_resources::unenforceable(&resolved, &self.cgroup, self.spurd_is_root)
         {
             return Err(Status::failed_precondition(format!(
-                "node {} cannot give the step limits of its own: {reason}",
-                self.reporter.hostname
+                "cannot give the step limits of its own: {reason}"
             )));
         }
         if overlap {
@@ -11896,6 +11929,14 @@ impl SlurmAgent for AgentService {
                         }
                     };
 
+                    let session_env = session_environment(
+                        &init,
+                        identity.as_ref(),
+                        &user,
+                        &entry,
+                        Self::session_environ(&entry).into_iter().collect(),
+                        &self.reporter.controller_addr,
+                    );
                     let cfg = executor::JobLaunchConfig {
                         job_id: init.job_id,
                         run_attempt,
@@ -11911,10 +11952,11 @@ impl SlurmAgent for AgentService {
                         array_job_id: None,
                         array_task_id: None,
                         environment: interactive_step_environment(
-                            Self::session_environ(&entry),
+                            session_env,
                             entry.env_vars(init.job_id),
                             host_identity_env,
                             fresh_container_env,
+                            job_devices.gpus(),
                         ),
                         stdout_path: String::new(),
                         stderr_path: String::new(),
@@ -13976,8 +14018,8 @@ impl AgentService {
             .collect()
     }
 
-    /// The environment a session that *enters* a running job starts from: the
-    /// job's own, never spurd's. For a container job the tracked pid is the
+    /// The environment of a running job, never spurd's, for a session that
+    /// *enters* it. For a container job the tracked pid is the
     /// shepherd (a spurd fork carrying spurd's env), so read the container's
     /// workload (PID 1) instead. Callers must `env_clear()` first.
     fn session_environ(entry: &crate::job_entry::JobEntry) -> Vec<(String, String)> {
@@ -17610,7 +17652,7 @@ mod tests {
         let step_id = 4;
         // The spool path is keyed by job and step alone, so a file left by an
         // earlier run of this test would read as one this run opened.
-        crate::executor::cleanup_step_spool(job_id, step_id);
+        crate::executor::cleanup_job_spool(job_id);
 
         let req = Request::new(RunCommandRequest {
             command: vec!["true".into()],
@@ -18644,22 +18686,141 @@ mod tests {
         );
     }
 
+    fn env_of(vars: &[(&str, &str)]) -> HashMap<String, String> {
+        vars.iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    /// The environment of a session in alice's job, whose process has `job`.
+    fn session_of_alice(
+        client: &[(&str, &str)],
+        identity: Option<&str>,
+        job: &[(&str, &str)],
+        container: crate::job_entry::JobContainer,
+    ) -> HashMap<String, String> {
+        let init = InitSession {
+            env: env_of(client),
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let identity = identity.map(user_identity);
+        let mut entry = plain_job_entry();
+        entry.container = container;
+        let owner = "alice";
+        session_environment(
+            &init,
+            identity.as_ref(),
+            owner,
+            &entry,
+            env_of(job),
+            "http://c1",
+        )
+    }
+
+    #[test]
+    fn a_session_takes_the_users_variables_from_its_client_and_the_jobs_from_the_job() {
+        use crate::job_entry::JobContainer;
+        let job = [
+            ("PATH", "/job/bin"),
+            ("MODULE", "of the job"),
+            ("SPUR_JOB_NAME", "train"),
+            ("SLURMD_NODENAME", "n1"),
+            ("ROCR_VISIBLE_DEVICES", "0,1"),
+            ("NCCL_IB_HCA", "=mlx5_1"),
+            ("SPUR_CONTROLLER_ADDR", "http://c2"),
+        ];
+        // As from a shell in another job, one without GPUs.
+        let client = [
+            ("PATH", "/client/bin"),
+            ("KUBECONFIG", "/home/alice/.kube/config"),
+            ("SPUR_IMMEDIATE", "5"),
+            ("SPUR_JOB_NAME", "other"),
+            ("SPUR_ARRAY_TASK_ID", "3"),
+            ("SLURMD_NODENAME", "n9"),
+            ("ROCR_VISIBLE_DEVICES", "-1"),
+            ("HIP_VISIBLE_DEVICES", "-1"),
+            ("NCCL_IB_HCA", "=mlx5_9"),
+        ];
+        let expected = env_of(&[
+            ("PATH", "/client/bin"),
+            ("KUBECONFIG", "/home/alice/.kube/config"),
+            ("SPUR_IMMEDIATE", "5"),
+            ("SPUR_JOB_NAME", "train"),
+            ("SLURMD_NODENAME", "n1"),
+            ("ROCR_VISIBLE_DEVICES", "0,1"),
+            ("NCCL_IB_HCA", "=mlx5_1"),
+            ("SPUR_CONTROLLER_ADDR", "http://c2"),
+        ]);
+        let of = |client, identity, container| session_of_alice(client, identity, &job, container);
+        assert_eq!(of(&client, None, JobContainer::None), expected);
+        assert_eq!(of(&client, Some("alice"), JobContainer::None), expected);
+        // An older client, an operator, and a container whose programs are not where ours are.
+        assert_eq!(of(&[], None, JobContainer::None), env_of(&job));
+        assert_eq!(
+            of(&client, Some("operator"), JobContainer::None),
+            env_of(&job)
+        );
+        let image = JobContainer::Image("/images/train.sqsh".into());
+        assert_eq!(of(&client, None, image), env_of(&job));
+    }
+
+    /// Or kubectl in it would act on whatever cluster the user's own file names.
+    #[test]
+    fn a_session_in_a_cluster_job_talks_to_its_cluster() {
+        let job = [
+            ("SPUR_K8S_NAME", "dev"),
+            ("KUBECONFIG", "/run/job/kubeconfig"),
+        ];
+        let client = [("KUBECONFIG", "/home/alice/.kube/config")];
+        let container = crate::job_entry::JobContainer::None;
+        let session = session_of_alice(&client, None, &job, container);
+        assert_eq!(session["KUBECONFIG"], "/run/job/kubeconfig");
+    }
+
+    /// A job that `srun --pty` submitted has no process to take it from.
+    #[test]
+    fn a_session_always_finds_the_controller() {
+        let client = [
+            ("SPUR_CONTROLLER_ADDR", "http://elsewhere"),
+            ("TERM", "vt100"),
+        ];
+        let container = crate::job_entry::JobContainer::None;
+        let session = session_of_alice(&client, None, &[], container);
+        assert_eq!(session["SPUR_CONTROLLER_ADDR"], "http://c1");
+    }
+
+    #[test]
+    fn a_session_in_a_job_without_gpus_cannot_ask_for_them() {
+        let client = env_of(&[("ROCR_VISIBLE_DEVICES", "0,1")]);
+        let of_session = |gpus: &[u64]| {
+            interactive_step_environment(client.clone(), Vec::new(), None, None, gpus)
+        };
+        let mut denied = HashMap::new();
+        spur_core::task_launch::gpu_deny_visibility(&mut denied);
+        let name = "ROCR_VISIBLE_DEVICES";
+        assert_eq!(of_session(&[]).get(name), denied.get(name));
+        assert_eq!(of_session(&[4]).get(name), client.get(name));
+    }
+
     // A fresh container step's own GPU grant only ever exists in the env this
     // step just built for it — never in the parent job's own session — so it
     // must survive being layered onto that session env, not get shadowed by it.
     #[test]
     fn interactive_step_environment_keeps_the_fresh_container_gpu_grant() {
-        let session_env = vec![
-            ("HOME".to_string(), "/root".to_string()),
-            ("SPUR_JOB_ID".to_string(), "42".to_string()),
-        ];
+        let session_env = env_of(&[("HOME", "/root"), ("SPUR_JOB_ID", "42")]);
         let mut fresh_container_env = HashMap::new();
         fresh_container_env.insert("ROCR_VISIBLE_DEVICES".to_string(), "0,1".to_string());
         fresh_container_env.insert("SPUR_JOB_GPUS".to_string(), "0,1".to_string());
         fresh_container_env.insert("HOME".to_string(), "/home/spur".to_string());
 
-        let environment =
-            interactive_step_environment(session_env, Vec::new(), None, Some(fresh_container_env));
+        let environment = interactive_step_environment(
+            session_env,
+            Vec::new(),
+            None,
+            Some(fresh_container_env),
+            &[0, 1],
+        );
 
         assert_eq!(
             environment.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
@@ -18697,8 +18858,13 @@ mod tests {
             ("SHELL".to_string(), "/bin/bash".to_string()),
         ]));
 
-        let environment =
-            interactive_step_environment(Vec::new(), job_env_vars, host_identity_env, None);
+        let environment = interactive_step_environment(
+            HashMap::new(),
+            job_env_vars,
+            host_identity_env,
+            None,
+            &[],
+        );
 
         assert_eq!(
             environment.get("TERM").map(String::as_str),

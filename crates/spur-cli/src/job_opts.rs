@@ -5,6 +5,8 @@
 //! needs another default or help text for one changes it with `mut_arg`.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use clap::Args;
@@ -299,6 +301,71 @@ pub(crate) fn license_gres(licenses: &[String]) -> impl Iterator<Item = String> 
         .map(move |license| format!("{prefix}{license}"))
 }
 
+/// How long salloc and srun wait for resources.
+#[derive(Args, Debug, Clone)]
+pub struct AllocWaitOpts {
+    /// Give up if the resources are not available within SECONDS, or one second if none are given.
+    /// 0 waits as long as it takes, as without this option
+    #[arg(
+        short = 'I',
+        long,
+        value_name = "SECONDS",
+        num_args = 0..=1,
+        default_missing_value = "1",
+        // So that `srun -I hostname` runs hostname. `opt_source::parse` adds it to `-I60`.
+        require_equals = true
+    )]
+    pub immediate: Option<u64>,
+}
+
+impl AllocWaitOpts {
+    /// Starts the clock.
+    pub(crate) fn start(&self) -> StartLimit {
+        StartLimit {
+            since: Instant::now(),
+            limit: self.immediate.filter(|s| *s > 0).map(Duration::from_secs),
+        }
+    }
+}
+
+/// The time that `--immediate` leaves a job or a step to start, if any.
+pub(crate) struct StartLimit {
+    since: Instant,
+    limit: Option<Duration>,
+}
+
+impl StartLimit {
+    #[cfg(test)]
+    pub(crate) fn over() -> Self {
+        Self {
+            since: Instant::now(),
+            limit: Some(Duration::ZERO),
+        }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        self.left() == Some(Duration::ZERO)
+    }
+
+    /// `delay`, or what is left if that is shorter.
+    pub(crate) fn cap(&self, delay: Duration) -> Duration {
+        self.left().map_or(delay, |left| left.min(delay))
+    }
+
+    fn left(&self) -> Option<Duration> {
+        let elapsed = self.since.elapsed();
+        self.limit.map(|limit| limit.saturating_sub(elapsed))
+    }
+}
+
+/// Follows the name of what did not start: "job 42 did not start within 5s (--immediate)".
+impl fmt::Display for StartLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seconds = self.limit.unwrap_or_default().as_secs();
+        write!(f, "did not start within {seconds}s (--immediate)")
+    }
+}
+
 /// How sbatch and srun start the job's processes.
 #[derive(Args, Debug, Clone)]
 pub struct ProcessOpts {
@@ -405,6 +472,23 @@ mod tests {
     use crate::env_defaults::EnvGuard;
     use crate::input_env::SALLOC;
     use serial_test::serial;
+
+    #[test]
+    fn only_a_number_of_seconds_limits_the_wait() {
+        let hour = Duration::from_secs(3600);
+        for immediate in [None, Some(0)] {
+            let limit = AllocWaitOpts { immediate }.start();
+            assert!(!limit.is_over());
+            assert_eq!(limit.cap(hour), hour);
+        }
+        let limit = AllocWaitOpts {
+            immediate: Some(60),
+        }
+        .start();
+        assert!(!limit.is_over());
+        assert!(limit.cap(hour) <= Duration::from_secs(60));
+        assert_eq!(limit.cap(Duration::ZERO), Duration::ZERO);
+    }
 
     /// Or a variable exported for some jobs would have the others refused, for two GPU forms.
     #[test]

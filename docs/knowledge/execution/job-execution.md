@@ -230,7 +230,8 @@ The supervisor's teardown order after the workload exits:
    reaped. A step with a cgroup reaps it instead. A step with a container rootfs then
    removes it.
    The lifetime-owning step also removes the job spool; a step's spool
-   outlives it so the agent can still read its output.
+   outlives it so the agent can still read its output. That holds for a failed
+   launch too: its reason is in the step's error stream and nowhere else srun looks.
 6. For the step owning the job's lifetime only: node epilog (`[hooks] epilog`,
    root) and SPANK `TaskExit`/`JobEpilog`. Then append `EpilogCompleted`.
 7. Push `StepdCompleted` to `spurd` on `<state_dir>/runtime/agent.sock`. On
@@ -341,6 +342,15 @@ are left out. The controller-side apply is `ClusterManager::apply_node_exit`.
   custody on `<session_dir>/ptyfd.sock` (`SCM_RIGHTS`), so the terminal
   survives an agent restart: a restarted agent reclaims orphaned masters with
   `CUSTODY_RECLAIM_ANY`, and sends `CUSTODY_RELEASE` once the terminal closes.
+- A session's environment (`session_environment` in `agent_server.rs`): the user's variables
+  come from the client (`InitSession.env`), what Spur decides from the job's process, because
+  the client may run in another job: the variables Spur writes, GPU selectors, NIC variables,
+  and a cluster job's `KUBECONFIG`. A new variable of that kind belongs in `of_job` there.
+  All of it comes from the job if the client sends none (`sattach`, salloc's node shell), if
+  the session joins the job's container, or if the client does not own the job, whose
+  processes could read an operator's token. What the agent controls is layered on top: job
+  and host identity, a fresh container's variables, the device plan, and the GPU denial of a
+  job without GPUs.
 - `TaskProlog` `print` output to a PTY uses non-blocking writes
   (`write_fd_nonblocking`) so a launch with no reader attached yet never
   stalls; output beyond the terminal buffer is dropped with a warning.

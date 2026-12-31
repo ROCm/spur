@@ -4,8 +4,11 @@
 use crate::clap_exit::usage_error;
 use crate::export_env::without_credentials;
 use crate::input_env::{self, SALLOC};
-use crate::job_opts::{JobOpts, PlacementOpts, ResourceOpts};
+use crate::interrupt::{eprintln, CancelsJob, OpenStep, Signals};
+use crate::job_opts::{AllocWaitOpts, JobOpts, PlacementOpts, ResourceOpts};
+use crate::job_runtime;
 use crate::opt_source::{self, Source, Sources};
+use crate::srun::{PtySession, PtyStep};
 use crate::submitter::{self, Submitter};
 use anyhow::{Context, Result};
 use clap::error::ErrorKind;
@@ -13,7 +16,7 @@ use clap::Parser;
 use spur_core::job_request::Work;
 use spur_core::spur_env::SpurEnv;
 use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
-use spur_proto::proto::{CancelJobRequest, GetJobRequest, JobInfo, JobSpec, SubmitJobRequest};
+use spur_proto::proto::{JobInfo, JobSpec, SubmitJobRequest};
 use std::io::IsTerminal;
 
 /// Allocate resources for an interactive job.
@@ -33,6 +36,9 @@ pub struct SallocArgs {
 
     #[command(flatten)]
     pub resources: ResourceOpts,
+
+    #[command(flatten)]
+    pub wait: AllocWaitOpts,
 
     /// Mount the node's credential mint socket into the container of each
     /// `srun --container-image` step in this allocation, so a nested srun there
@@ -99,12 +105,13 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     .await?;
     crate::capability::require_k8s_job_capability(&mut client, job_spec.k8s.is_some()).await?;
 
-    let response = client
-        .submit_job(SubmitJobRequest {
-            spec: Some(job_spec),
-        })
-        .await
-        .context("job submission failed")?;
+    // From before the submission, so that no signal can leave the job behind.
+    let mut signals = Signals::all()?;
+    let submission = client.submit_job(SubmitJobRequest {
+        spec: Some(job_spec),
+    });
+    let response = signals.answer_to(submission).await;
+    let response = response.context("job submission failed")?;
 
     let response = response.into_inner();
     for warning in &response.warnings {
@@ -113,67 +120,27 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     let job_id = response.job_id;
     eprintln!("salloc: Pending job allocation {}...", job_id);
 
-    crate::interactive::install_ctrl_c_cancel(
+    // Also while the shell runs. A raw-mode session sends a typed Ctrl-C to the remote shell as a
+    // byte, so a SIGINT comes only from outside one.
+    let _interrupt = CancelsJob::on(
+        signals,
         client.clone(),
+        controller.clone(),
         job_id,
         submit_user.clone(),
         "salloc",
     );
 
-    // Wait for the job to start running (with timeout and progress)
-    let job_info;
-    let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(300);
-    let mut last_reason = String::new();
-    loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-        if start.elapsed() > timeout {
-            eprintln!(
-                "salloc: timed out waiting for job {} to start (last reason: {})",
-                job_id, last_reason
-            );
-            let cancel_user =
-                crate::interactive::resolve_job_owner_for_cancel(&mut client, job_id, &submit_user)
-                    .await;
-            let _ = client
-                .cancel_job(CancelJobRequest {
-                    job_id,
-                    signal: 0,
-                    user: cancel_user,
-                })
-                .await;
-            std::process::exit(1);
-        }
-
-        match client.get_job(GetJobRequest { job_id }).await {
-            Ok(resp) => {
-                let job = resp.into_inner();
-                match job.state {
-                    1 => {
-                        // RUNNING
-                        job_info = job;
-                        break;
-                    }
-                    3..=7 => {
-                        // Terminal
-                        eprintln!("salloc: job {} ended before allocation was granted", job_id);
-                        std::process::exit(1);
-                    }
-                    _ => {
-                        let reason = job.state_reason.clone();
-                        if reason != last_reason && !reason.is_empty() && reason != "None" {
-                            eprintln!("salloc: job {} pending ({})", job_id, reason);
-                            last_reason = reason;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("salloc: warning: {}", e.message());
-            }
-        }
-    }
+    let limit = args.wait.start();
+    let job_info = job_runtime::wait_for_start(
+        &mut client,
+        &controller,
+        job_id,
+        &submit_user,
+        "salloc",
+        &limit,
+    )
+    .await?;
 
     let nodelist = &job_info.nodelist;
     eprintln!("salloc: Nodes {} are ready for job {}", nodelist, job_id);
@@ -196,26 +163,20 @@ pub async fn main_with_args(args: Vec<String>) -> Result<()> {
     );
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    // The cancel handler stays armed in both modes: a raw-mode session sends a
-    // typed Ctrl-C to the remote shell as a byte, so only a SIGINT outside one
-    // (session setup, reconnects, no controlling terminal) cancels the allocation.
     let exit_code = if interactive_step {
         run_shell_on_node(&mut client, job_id, &owner, &shell).await
     } else {
-        run_local_shell(&shell, allocation_shell_env(job_id, &job_info)).await?
+        let shell = run_local_shell(&shell, allocation_shell_env(job_id, &job_info)).await;
+        shell.unwrap_or_else(|error| {
+            eprintln!("salloc: error: {error:#}");
+            1
+        })
     };
 
     drop(_keepalive);
 
-    // Shell exited — cancel allocation
     eprintln!("salloc: Relinquishing job allocation {}", job_id);
-    let _ = client
-        .cancel_job(CancelJobRequest {
-            job_id,
-            signal: 0,
-            user: owner,
-        })
-        .await;
+    job_runtime::cancel(&mut client, &controller, job_id, &owner, "salloc").await;
 
     std::process::exit(exit_code);
 }
@@ -242,16 +203,16 @@ async fn run_shell_on_node(
     owner: &str,
     shell: &str,
 ) -> i32 {
-    let session = crate::srun::run_interactive_pty(
-        client,
-        job_id,
-        vec![shell.to_string()],
-        String::new(),
-        owner,
-        None,
-        crate::srun::PtySession::Extra,
-    )
-    .await;
+    let step = PtyStep {
+        command: vec![shell.to_string()],
+        node: String::new(),
+        container: None,
+        // salloc submitted its environment with the job, whose session has it.
+        env: Default::default(),
+        session: PtySession::Extra,
+    };
+    let open = OpenStep::default();
+    let session = crate::srun::run_interactive_pty(client, job_id, owner, step, &open).await;
     match session {
         Ok(exit_code) => exit_code,
         Err(e) => {
@@ -363,7 +324,8 @@ fn resolve_salloc_env(sources: &mut Sources, args: &mut SallocArgs) -> Result<()
         &mut args.job,
         &mut args.placement,
         &mut args.resources,
-    )
+    )?;
+    input_env::apply_alloc_wait(&SALLOC, sources, &mut args.wait)
 }
 
 #[cfg(test)]

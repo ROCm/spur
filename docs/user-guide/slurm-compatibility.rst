@@ -101,7 +101,8 @@ Behavioral Differences
 
 The commands accept Slurm syntax, but a few flags and behaviors differ or are not
 yet functional. See :doc:`/migration-from-slurm` for the full list of behavioral
-differences and current limitations.
+differences and current limitations, and :ref:`interrupting-jobs` for how
+``srun`` and ``salloc`` react to Ctrl-C and other signals.
 
 See Also
 --------

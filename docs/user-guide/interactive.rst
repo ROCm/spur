@@ -15,18 +15,25 @@ live. It operates in two modes:
 
 - **Standalone** — when run outside an allocation, it submits a new job, waits
   for the allocation, streams output from the node agent, and exits with the
-  job's exit code. Pressing Ctrl-C cancels the job. After the allocation is
-  granted, standalone ``srun`` (including ``--pty``) resolves the job owner from
-  the controller for step, keepalive, and cancel RPCs, the same way
-  ``srun`` does
-  inside an ``salloc`` shell via ``SPUR_JOB_USER``.
-- **Step mode** — when run inside an existing allocation (``SPUR_JOB_ID`` is set,
-  as under ``salloc`` or in a batch script), it creates a *job step* against the
-  parent allocation instead of submitting a new job.
+  job's exit code. Ctrl-C cancels the job (see :ref:`interrupting-jobs`). After
+  the allocation is granted, standalone ``srun`` (including ``--pty``) resolves
+  the job owner from the controller for step, keepalive, and cancel RPCs, the
+  same way ``srun`` does inside an ``salloc`` shell via ``SPUR_JOB_USER``.
+- **Step mode** — when run inside an existing allocation (``SPUR_JOB_ID`` or
+  ``SLURM_JOB_ID`` is set, as under ``salloc`` or in a batch script), it creates a
+  *job step* against the parent allocation instead of submitting a new job.
 
 Inside an allocation, a bare ``srun`` inherits the allocation's size
 (``--ntasks``, ``--cpus-per-task``, nodes, partition, account, QOS), so it runs
 at the allocation's scale unless you override on the command line.
+
+If the command cannot start on a node, for example because its container image is
+missing there, ``srun`` prints the reason and exits non-zero:
+
+.. code-block:: text
+
+   srun: node node1: container image '/images/train.sqsh' not found in [/var/spool/spur/images]. ...
+   srun: step 42.0 failed with exit code 1
 
 A step is named after the command line that created it. That name is stored
 capped at 256 bytes, so a longer command line is truncated on a character
@@ -52,7 +59,8 @@ Common options:
        ``SPUR_NTASKS`` / ``SLURM_NTASKS`` unless ``-n`` is typed.
    * - ``--cpus-per-task``
      - ``-c``
-     - CPUs per task. Default ``1``.
+     - CPUs per task. Standalone default ``1``; a nested step inherits the
+       job's unless ``-c`` is typed.
    * - ``--gres``
      -
      - Generic resources, e.g. ``gpu:8``.
@@ -72,9 +80,7 @@ Common options:
        (``SPUR_AUTH_TOKEN``, ``SPUR_REGISTRY_PASSWORD``) unless named. Default
        ``ALL``; env default ``SPUR_EXPORT_ENV``, then ``SRUN_EXPORT_ENV``, then
        ``SLURM_EXPORT_ENV`` (set by ``sbatch --export``). Under ``NONE`` a step
-       has no ``PATH``, so give the command's absolute path. Ignored for a
-       ``--pty`` step inside an existing allocation, which runs in the job's
-       environment.
+       has no ``PATH``, so give the command's absolute path.
    * - ``--partition``
      - ``-p``
      - Partition to run in.
@@ -89,9 +95,12 @@ Common options:
      -
      - Allocate a pseudo-terminal (use with an interactive shell). Inside an
        existing allocation this runs as an interactive step: a single task on
-       one node, started in the *job's* environment and working directory
-       rather than your shell's. ``srun`` warns about the flags that implies it
-       must drop — ``--output``/``--error``/``--input``, the task-sizing flags,
+       one node, started in the *job's* working directory. Your variables come
+       from your shell, as ``--export`` selects, and what Spur decides for a job
+       (its size, nodes and devices) from the job. In a job that runs in a
+       container, or in another user's job, all of them come from the job.
+       ``srun`` warns about the flags it must
+       drop — ``--output``/``--error``/``--input``, the task-sizing flags,
        and ``--cpu-bind``/``--gpu-bind``/``--label``/``--mpi``. ``--chdir`` moves
        the srun prolog/epilog but not the terminal. ``--container-image`` *is*
        honored — the interactive shell runs inside the container (see
@@ -101,14 +110,22 @@ Common options:
      - Prefix each output line with its task rank.
    * - ``--output``
      - ``-o``
-     - File for stdout. ``%j`` expands to the job ID; if ``-o`` is set but
-       ``-e`` is not, stderr follows stdout.
+     - File for stdout. ``%j`` expands to the job's ID, ``%x`` to its name and
+       ``%u`` to its user. In a job of an array, ``%A`` expands to the array's ID
+       and ``%a`` to the index. If ``-o`` is set but ``-e`` is not, stderr
+       follows stdout.
    * - ``--error``
      - ``-e``
      - File for stderr.
+   * - ``--immediate``
+     - ``-I``
+     - Give up if the resources are not available within one second, or within
+       the seconds you give: ``--immediate=60`` or ``-I60``, without a space. See
+       :ref:`immediate`.
    * - ``--jobid``
      -
-     - Target a running job (use with ``--overlap``).
+     - Target a running job (use with ``--overlap``). The srun prolog and epilog
+       run as for any other ``srun``.
    * - ``--overlap``
      -
      - Share resources with the targeted job's existing steps.
@@ -135,11 +152,11 @@ Interactive Allocation — ``salloc``
 ------------------------------------
 
 ``spur alloc`` (Slurm ``salloc``) requests an interactive allocation, waits for
-it to start (up to 300 seconds), then spawns your ``$SHELL`` with the allocation
-environment exported (``SPUR_JOB_ID``, ``SPUR_JOB_USER``, ``SPUR_NODELIST``,
+it to start, then spawns your ``$SHELL`` with the allocation environment
+exported (``SPUR_JOB_ID``, ``SPUR_JOB_USER``, ``SPUR_NODELIST``,
 ``SPUR_NNODES``, ``SPUR_NTASKS``, ``SPUR_CPUS_PER_TASK``, the
 partition/account/QOS variables, and their ``SLURM_*`` twins). When you exit the
-shell, the allocation is released. Ctrl-C cancels it.
+shell, the allocation is released. To cancel it, see :ref:`interrupting-jobs`.
 
 By default that shell runs on the host where you typed ``salloc``, not on the
 allocated node, as in Slurm. Commands at its prompt run on the submit host
@@ -147,9 +164,9 @@ unless you launch them with ``srun``. To get a shell on the node instead, see
 :ref:`salloc-interactive-step`.
 
 The allocation records the directory and environment ``salloc`` was run from:
-``SPUR_SUBMIT_DIR`` / ``SLURM_SUBMIT_DIR`` is that directory, and steps started
-in the job's environment (such as ``srun --pty``) see your variables, as with
-Slurm's default ``--export=ALL``. ``$SPUR_AUTH_TOKEN`` and
+``SPUR_SUBMIT_DIR`` / ``SLURM_SUBMIT_DIR`` is that directory, and a shell on the
+node (:ref:`salloc-interactive-step`) sees your variables, as with Slurm's
+default ``--export=ALL``. ``$SPUR_AUTH_TOKEN`` and
 ``$SPUR_REGISTRY_PASSWORD`` are left out of the recorded environment.
 
 When JWT authentication is enabled, ``salloc`` also passes ``$SPUR_AUTH_TOKEN``
@@ -262,7 +279,8 @@ retry in lockstep::
    srun: Job <id> step creation still disabled, retrying (Requested nodes are busy)
 
 The first line prints once; the second at most every 60 seconds. ``srun``
-keeps retrying until the step fits or the job ends. A waiting step is closed
+keeps retrying until the step fits, the job ends or ``--immediate`` runs out
+(:ref:`immediate`). A waiting step is closed
 ``CANCELLED`` if ``srun`` is interrupted (Ctrl-C) or terminated (``SIGTERM``,
 ``SIGHUP``) while it waits; ``srun`` then exits with 128 plus the signal
 number. A ``SIGKILL`` cannot be caught, so a step left waiting that way stays
@@ -394,7 +412,7 @@ a shell on the node never sees the end of piped input and would wait forever.
 ``--interactive-step`` still forces the node shell; piped input must then end
 with an explicit ``exit``. The terminal you run ``salloc`` from still switches to
 raw mode for the session, so a typed Ctrl-C does not interrupt it; send SIGINT
-to ``salloc`` (``kill -INT``) to cancel the allocation instead.
+or SIGTERM to ``salloc`` (``kill``) to cancel the allocation instead.
 
 Limitations:
 
@@ -412,6 +430,55 @@ Limitations:
   its session (for example the first node's ``spurd`` is down for longer than
   ``salloc``'s reconnect attempts), it releases the allocation. With the shell
   on the submit host, losing an ``srun --pty`` costs only that terminal.
+
+.. _immediate:
+
+Limiting the Wait
+-----------------
+
+``srun`` and ``salloc`` wait for resources as long as it takes. With
+``-I``/``--immediate`` they give up after one second, or after the seconds you
+give:
+
+.. code-block:: bash
+
+   salloc -N2 --immediate=600     # give up if there are no nodes within ten minutes
+
+A job that still waits in the queue by then is cancelled, and the command exits
+with 1. Once a job has its nodes, preparing them may take longer than that.
+Inside an allocation, ``srun --immediate`` limits how long a step waits for its
+share of the job (see :ref:`step-own-share`), and the job goes on.
+
+``--immediate=0`` waits as long as it takes, also in a shell that sets
+``SALLOC_IMMEDIATE`` or ``SLURM_IMMEDIATE``.
+
+.. _interrupting-jobs:
+
+Interrupting ``srun`` and ``salloc``
+------------------------------------
+
+Ctrl-C (``SIGINT``), ``SIGTERM`` (``kill``, ``timeout``, a CI runner) and
+``SIGHUP`` (a closed terminal) all end the command the same way:
+
+- A job that the command submitted is cancelled, whether it still waits for nodes
+  or already runs.
+- Inside an allocation, and with ``--jobid``, ``srun`` stops its step on the
+  nodes. The job goes on.
+
+The command then exits with 128 plus the number of the signal, for example 130
+for Ctrl-C. It waits up to ten seconds for the controller to confirm; a second
+signal ends that. One Ctrl-C is enough, where Slurm's ``srun`` asks for a second
+one within a second. In a ``--pty`` session and in the shell of ``salloc``, a
+typed Ctrl-C belongs to that session or shell.
+
+To let ``srun`` outlive your terminal, start it with ``nohup``, which keeps it
+from seeing ``SIGHUP``. ``SIGKILL`` cannot be caught. A job that still waits when
+its client is killed that way stays in the queue and takes its nodes when its
+turn comes. Once it runs, it ends when the controller misses the client
+(``inactive_limit_secs``).
+
+``sbatch --wait`` cancels its job only on Ctrl-C. Any other signal ends the wait
+and leaves the job alone.
 
 Attach to a Running Job — ``sattach``
 -------------------------------------
@@ -448,8 +515,8 @@ code: ``COMPLETED`` on ``0`` and ``FAILED`` otherwise, ``TIMEOUT`` if the
 shell was killed at its time limit or by the ``InactiveLimit`` reaper, and
 ``OUT_OF_MEMORY`` if the kernel OOM killer took it. A signal death reports
 ``128 + signal``, so a hangup is ``129``.
-This does not depend on the ``srun`` client: if the client is lost (closed
-terminal, ``kill -9``), the shell's exit still ends the job within seconds
+This does not depend on the ``srun`` client: if the client is lost (``kill -9``,
+a crashed login host), the shell's exit still ends the job within seconds
 rather than leaving the allocation in ``RUNNING``. A live client reports the
 exit too; whichever report arrives first finishes the job and the other is a
 no-op. ``srun`` marks its shell's step for the controller when it opens the
@@ -474,6 +541,11 @@ the client has been silent past the limit (see :ref:`inactive-limit`). With
 
 Surviving a Controller Restart
 ------------------------------
+
+``srun``, ``salloc`` and ``sbatch --wait`` keep waiting for their job while no
+controller answers, and say so once. If one answers but refuses to show the job,
+they stop, and ``srun`` and ``salloc`` cancel it. When the shell or command ends,
+they try for up to ten seconds to give the job back.
 
 Buffered ``srun`` steps, including steps inside ``sbatch`` scripts and
 multi-node ``mpirun`` daemon placement, survive a controller restart while

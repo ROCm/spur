@@ -2966,20 +2966,6 @@ pub fn cleanup_job_spool(job_id: JobId) {
     }
 }
 
-/// Remove just one step's output, for a supervisor that does not own the job's
-/// spool — its siblings are still writing to theirs.
-pub fn cleanup_step_spool(job_id: JobId, step_id: u32) {
-    cleanup_step_spool_under(&default_job_spool_candidates(), job_id, step_id);
-}
-
-fn cleanup_step_spool_under(roots: &[PathBuf], job_id: JobId, step_id: u32) {
-    for stderr in [false, true] {
-        for path in step_output_path_candidates_under(roots, job_id, step_id, stderr) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 /// Scratch the job's processes read: theirs when spurd is root, so only the job
 /// and root can read it, as Slurm does with the batch script.
 pub(crate) fn job_scratch_owner(uid: u32, gid: u32) -> ScratchOwner {
@@ -3930,22 +3916,6 @@ mod tests {
         let err = step_output_open_error(path, std::io::Error::from_raw_os_error(libc::EDQUOT));
         assert!(matches!(err, LaunchError::Other(_)));
         assert!(err.drain_reason().is_none());
-    }
-
-    #[test]
-    fn purging_one_step_leaves_its_siblings_output() {
-        let root = tempfile::tempdir().expect("spool root");
-        let job_dir = root.path().join("job771");
-        std::fs::create_dir_all(&job_dir).expect("job spool");
-        let mine = job_dir.join("step0.out");
-        let sibling = job_dir.join("step1.out");
-        std::fs::write(&mine, "mine").expect("mine");
-        std::fs::write(&sibling, "sibling").expect("sibling");
-
-        cleanup_step_spool_under(&[root.path().to_path_buf()], 771, 0);
-
-        assert!(!mine.exists(), "the step's own output is purged");
-        assert!(sibling.exists(), "a live sibling's output must survive");
     }
 
     #[test]

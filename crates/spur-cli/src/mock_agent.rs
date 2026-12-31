@@ -10,6 +10,7 @@
 //! implemented; every other RPC reports `unimplemented` so a test that drifts
 //! onto an unmocked call fails loudly instead of silently succeeding.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +31,8 @@ pub(crate) struct ScriptedStream {
 /// or an immediate error standing in for the job's interactive slot still
 /// looking busy from a just-missed prior attempt.
 pub(crate) enum ScriptedSession {
+    /// The session opens and goes on for good.
+    Open,
     Disconnect,
     Exit(i32),
     Hang,
@@ -43,6 +46,7 @@ pub(crate) struct StreamCapture {
     script: Arc<Mutex<Vec<ScriptedStream>>>,
     session_script: Arc<Mutex<Vec<ScriptedSession>>>,
     session_count: Arc<Mutex<u32>>,
+    session_envs: Arc<Mutex<Vec<HashMap<String, String>>>>,
 }
 
 impl StreamCapture {
@@ -73,6 +77,11 @@ impl StreamCapture {
     /// How many `InteractiveSession` calls the mock has served.
     pub(crate) fn session_count(&self) -> u32 {
         *self.session_count.lock().expect("capture lock")
+    }
+
+    /// The environment that each session brought.
+    pub(crate) fn session_envs(&self) -> Vec<HashMap<String, String>> {
+        self.session_envs.lock().expect("capture lock").clone()
     }
 
     fn next_session(&self) -> Option<ScriptedSession> {
@@ -154,8 +163,12 @@ mock_agent_impl! {
 
         async fn interactive_session(
             &self,
-            _request: Request<tonic::Streaming<proto::InteractiveInput>>,
+            request: Request<tonic::Streaming<proto::InteractiveInput>>,
         ) -> Result<Response<Self::InteractiveSessionStream>, Status> {
+            let first = request.into_inner().message().await?;
+            if let Some(proto::interactive_input::Msg::Init(init)) = first.and_then(|m| m.msg) {
+                self.capture.session_envs.lock().expect("capture lock").push(init.env);
+            }
             *self.capture.session_count.lock().expect("capture lock") += 1;
             let attempt = self.capture.next_session();
             // Never returns: stands in for a peer whose socket isn't torn
@@ -177,6 +190,7 @@ mock_agent_impl! {
                     | Some(ScriptedSession::Disconnect)
                     | Some(ScriptedSession::Hang)
                     | Some(ScriptedSession::AlreadyExists) => {}
+                    Some(ScriptedSession::Open) => tx.closed().await,
                     Some(ScriptedSession::Exit(code)) => {
                         let _ = tx
                             .send(Ok(proto::InteractiveOutput {

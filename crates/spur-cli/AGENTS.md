@@ -29,6 +29,19 @@ Kind-dependent decisions follow the launch-kind rule in
   the failing test prints; a new option also needs a command line in `spec_inventory.rs`, and
   its variables a value in `sample` there. Those command lines also check `merge_directives`,
   which lists sbatch's options by hand.
+- `testdata/runs.txt` pins how whole runs of sbatch --wait, salloc and srun wait and end: what
+  they print, what they ask of the controller, and their exit status (`run_inventory.rs`).
+  Each is a process of its own, since these commands end in `process::exit`.
+- A command that waits for a job or holds an allocation looks at it, keeps it alive and ends it
+  through `job_runtime::ask`. A connection does not outlive its controller: after a restart,
+  native auth refuses the credentials that were minted for the old one, so a plain client would
+  never recover. Waits go through `job_runtime`, which also believes that a job ended other than
+  COMPLETED, or that the controller does not know it, only when it sees it twice. Which errors
+  are worth asking again is `spur_proto::controller_rpc_retryable`'s choice, and
+  `Unauthenticated` besides, for a credential service that restarts.
+- A command that has a job or a step to give back must not die on the way there: import
+  `interrupt::eprintln` (the standard one panics when the terminal is gone), and record an open
+  step in `OpenStep`, inside `or_give_up_step`.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `ResourceOpts::settle_conflicts` applies Slurm's option-source rule
@@ -82,8 +95,9 @@ General CLI > env > defaults ordering is in
 
 - srun step mode: a `ResourceExhausted` from the agent (step share does not fit
   beside other typed steps) is retried via `BusyStepWait` with Slurm's "step
-  creation temporarily disabled" message, not surfaced as failure. Ctrl-C
-  during the wait ends the step `CANCELLED` instead of launching it.
+  creation temporarily disabled" message, not surfaced as failure, unless
+  `--immediate` runs out. Ctrl-C during the wait ends the step `CANCELLED`
+  instead of launching it.
 - `--container-readonly` is rejected at submission because the runtime does
   not enforce it; accepting it would give a false sense of isolation. The
   controller refuses it too (`job_validate::SpecError::ReadOnlyContainer`).
@@ -95,6 +109,11 @@ General CLI > env > defaults ordering is in
 - Each format-driven command keeps a `header_map` and a `resolve_field`; a
   letter/name registered in one needs the other (tests assert every header
   has a render arm).
+
+- Once a command has caught a signal, the signal's default action never comes back, so a
+  dropped `interrupt::Signals` leaves a process that ignores SIGTERM. Keep a `CancelsJob` for
+  as long as the command lives, and do what follows a step, such as the srun epilog, inside
+  `or_give_up_step`.
 
 ## Security
 

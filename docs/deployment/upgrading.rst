@@ -55,6 +55,31 @@ the ones that should not apply, and look out for these:
 - ``SBATCH_ARRAY_INX``, ``SBATCH_REQUEUE`` and the container variables:
   ``sbatch --k8s`` is refused with them, as with their options.
 
+Behavior of salloc and srun
+---------------------------
+
+- ``srun`` now also runs its command as a step when only ``SLURM_JOB_ID`` is set,
+  as Slurm's does. It used to submit a job of its own. In a shell that belongs to
+  a job of a real Slurm cluster, unset the variable first.
+- A session of ``srun --pty`` or ``srun --jobid`` now starts with the variables of
+  your shell, as ``--export`` selects them, like any other step. It used to get
+  the job's, and next to none if ``srun --pty`` had submitted the job. This needs
+  the new ``spurd`` too.
+- ``srun --jobid`` now runs ``srun_prolog`` and ``srun_epilog`` (or ``--prolog``
+  and ``--epilog``) too. A prolog that fails keeps you from attaching.
+- ``salloc`` used to cancel a job that had not started after five minutes. It now
+  waits as long as it takes, as Slurm's does. ``export SALLOC_IMMEDIATE=300``
+  brings the limit back, and ``--immediate`` sets one for a single command.
+- ``SIGTERM`` and ``SIGHUP`` now cancel the job of an ``srun`` or ``salloc``, as
+  Ctrl-C does. Its job used to stay behind. Start a command that should outlive
+  your terminal with ``nohup``. See :ref:`interrupting-jobs`.
+- Inside an allocation, a signal to ``srun``, Ctrl-C included, now stops its step
+  on the nodes. A step that had started used to run on.
+- Some messages changed, for scripts that look for them. A failed step is
+  reported as ``srun: step 42.0 failed with exit code 7`` instead of
+  ``srun: job 42 failed ...``, and a job that ends in the queue as
+  ``Error: job 42 cancelled before it started``.
+
 Container images of srun
 ------------------------
 

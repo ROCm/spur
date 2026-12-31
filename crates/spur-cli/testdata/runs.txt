@@ -1,0 +1,348 @@
+sbatch --wait --wrap=true | a job that completes
+    exit 0
+sbatch --wait --wrap=true | a job that fails with 5
+    exit 5
+sbatch --wait --wrap=true | a job that fails without a status
+    exit 1
+sbatch --wait --wrap=true | a cancelled job
+    exit 1
+sbatch --wait --wrap=true | a job that times out
+    exit 1
+sbatch --wait --wrap=true | a job out of memory
+    exit 1
+sbatch --wait --wrap=true | a job that is suspended, then preempted
+    exit 7
+sbatch --wait --wrap=true | a job that is requeued
+    exit 0
+sbatch --wait --wrap=true | a controller that goes away for a moment
+    sbatch: warning: lost the controller (mock get_job failure); still waiting for job 42
+    exit 0
+sbatch --wait --wrap=true | a job the controller does not know
+    Error: cannot follow job 42: mock get_job failure
+    exit 1
+salloc | a shell that exits with 3
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: job 42 pending (Priority)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 3
+salloc | a controller that restarts while the shell runs
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a job that waits for its nodes
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a job that is requeued before it starts
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a job that is cancelled while it waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    Error: job 42 cancelled before it started
+    exit 1
+salloc | a job that misses its --deadline
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    Error: job 42 hit its --deadline before it started
+    exit 1
+salloc | a new leader that is still catching up
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a controller that restarts while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: warning: lost the controller (mock get_job failure); still waiting for job 42
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc | a job the controller does not know
+    salloc: Pending job allocation 42...
+    Error: cannot follow job 42: mock get_job failure
+    exit 1
+salloc | a controller that refuses to show the job
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    Error: cannot follow job 42: mock get_job failure
+    > CancelJob signal=0 user=alice
+    exit 1
+salloc | a job that ends before the shell
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    > CancelJob signal=0 user=alice
+    exit 0
+SHELL=/nonexistent salloc | a shell that cannot start
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: error: failed to spawn shell: No such file or directory (os error 2)
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 1
+srun hostname | a command that succeeds
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: job 42 pending (Priority)
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+srun hostname | a command that exits with 7
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: job 42 failed with exit code 7
+    > CompleteJob exit_code=7 user=alice
+    exit 7
+srun hostname | a controller that restarts while the command runs
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+srun hostname | a job that is requeued before it starts
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+srun hostname | a job that is cancelled while it waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    Error: job 42 cancelled before it started
+    exit 1
+srun hostname | a controller that restarts while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: warning: lost the controller (mock get_job failure); still waiting for job 42
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+srun hostname | a job the controller does not know
+    srun: Pending job allocation 42...
+    Error: cannot follow job 42: mock get_job failure
+    exit 1
+SPUR_JOB_ID=42 srun hostname | a step that succeeds
+    exit 0
+SPUR_JOB_ID=42 srun hostname | a step that exits with 7
+    srun: step 42.4242 failed with exit code 7
+    exit 7
+SLURM_JOB_ID=42 srun hostname | a step that exits with 7
+    srun: step 42.4242 failed with exit code 7
+    exit 7
+srun hostname | a command with hooks
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    $ prolog job=0
+    $ epilog job=42
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+SPUR_JOB_ID=42 srun hostname | a step with hooks
+    $ prolog job=42
+    $ epilog job=42
+    exit 0
+SPUR_JOB_ID=42 srun --immediate hostname | a step with hooks that finds no room in time
+    srun: Job 42 step creation temporarily disabled, retrying (Requested nodes are busy)
+    Error: step 42.4242 did not start within 1s (--immediate)
+    $ prolog job=42
+    $ epilog job=42
+    > CompleteJobStep step=4242 cancelled
+    exit 1
+SPUR_JOB_ID=42 srun --controller=http://127.0.0.1:1 hostname | a step with hooks and no controller
+    Error: failed to connect to spurctld
+    $ prolog job=42
+    $ epilog job=42
+    exit 1
+srun --jobid=42 --overlap bash | a command in another user's job
+    > InteractiveSession in the job's environment
+    exit 0
+SPUR_JOB_ID=7 srun --jobid=42 --overlap bash | a command with hooks, from another job
+    $ prolog job=42
+    $ epilog job=42
+    > InteractiveSession in the user's environment
+    exit 7
+salloc --immediate=60 | a job that starts in time
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > CancelJob signal=0 user=alice
+    exit 0
+salloc --immediate | a job that does not start in time
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    Error: job 42 did not start within 1s (--immediate)
+    > CancelJob signal=0 user=alice
+    exit 1
+srun --immediate hostname | a job that does not start in time
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    Error: job 42 did not start within 1s (--immediate)
+    > CancelJob signal=0 user=alice
+    exit 1
+SPUR_JOB_ID=42 srun --immediate hostname | a step that finds no room in time
+    srun: Job 42 step creation temporarily disabled, retrying (Requested nodes are busy)
+    Error: step 42.4242 did not start within 1s (--immediate)
+    > CompleteJobStep step=4242 cancelled
+    exit 1
+SPUR_JOB_ID=42 srun --immediate hostname | a step that finds room at the last moment
+    srun: Job 42 step creation temporarily disabled, retrying (Requested nodes are busy)
+    srun: StepId=42.4242 started
+    exit 0
+salloc --interactive-step | a shell that exits with 3
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: Relinquishing job allocation 42
+    > InteractiveSession in the job's environment
+    > CancelJob signal=0 user=alice
+    exit 3
+srun --pty bash | a command that exits with 7
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: opening interactive session on n[1-2]
+    > InteractiveSession in the user's environment
+    > CompleteJob exit_code=7 user=alice
+    exit 7
+SPUR_JOB_ID=42 srun --pty bash | a step that exits with 7
+    > InteractiveSession in the user's environment
+    exit 7
+sbatch --wait --wrap=true | SIGINT while it waits
+    sbatch: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+sbatch --wait --wrap=true | SIGTERM while it waits
+    killed by signal 15
+salloc | SIGTERM while it submits the job
+    salloc: Pending job allocation 42...
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+srun hostname | SIGINT while it submits the job
+    srun: Pending job allocation 42...
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+srun hostname | SIGHUP while the job waits, unheard
+    > CancelJob signal=0 user=alice
+    exit 129
+salloc | SIGHUP while the shell runs, unheard
+    > CancelJob signal=0 user=alice
+    exit 129
+salloc | SIGINT while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+salloc | SIGTERM while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+salloc | SIGHUP while the job waits
+    salloc: Pending job allocation 42...
+    salloc: job 42 pending (Resources)
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 129
+salloc | SIGHUP while the shell runs
+    salloc: Pending job allocation 42...
+    salloc: Nodes n[1-2] are ready for job 42
+    salloc: Granted job allocation 42
+    salloc: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 129
+srun hostname | SIGINT while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 130
+srun hostname | SIGTERM while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+srun hostname | SIGHUP while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 129
+srun hostname | SIGTERM while the command runs
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: cancelling job 42...
+    > CancelJob signal=0 user=alice
+    exit 143
+srun --pty bash | SIGTERM while the command runs
+    srun: Pending job allocation 42...
+    srun: job 42 running on n[1-2]
+    srun: opening interactive session on n[1-2]
+    srun: cancelling job 42...
+    > InteractiveSession in the user's environment
+    > CancelJob signal=0 user=alice
+    exit 143
+nohup srun hostname | SIGHUP while the job waits
+    srun: Pending job allocation 42...
+    srun: job 42 pending (Resources)
+    srun: job 42 running on n[1-2]
+    > CompleteJob exit_code=0 user=alice
+    exit 0
+SPUR_JOB_ID=42 srun hostname | SIGTERM while a step runs
+    srun: cancelling step 42.4242...
+    > CompleteJobStep step=4242 cancelled
+    exit 143
+SPUR_JOB_ID=42 srun --pty bash | SIGHUP while a step runs
+    srun: cancelling step 42.4242...
+    > InteractiveSession in the user's environment
+    > CompleteJobStep step=4242 cancelled
+    exit 129
+srun --jobid=42 --overlap bash | SIGTERM while the command runs
+    srun: cancelling step 42.4242...
+    > InteractiveSession in the user's environment
+    > CompleteJobStep step=4242 cancelled
+    exit 143
+SPUR_JOB_ID=42 srun hostname | SIGTERM while the epilog of a step runs
+    $ prolog job=42
+    $ epilog job=42
+    exit 143
+SPUR_JOB_ID=42 srun --pty bash | SIGHUP while the epilog of a step runs
+    $ prolog job=42
+    $ epilog job=42
+    > InteractiveSession in the user's environment
+    exit 129
+srun --jobid=42 --overlap bash | SIGINT while the epilog runs
+    $ prolog job=42
+    $ epilog job=42
+    > InteractiveSession in the user's environment
+    exit 130

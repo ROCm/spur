@@ -3395,11 +3395,11 @@ submitting host on each invocation.
      - Agent restart
    * - ``srun_prolog``
      - ``SrunProlog``
-     - srun node, before step dispatch
+     - srun node, before the command starts — for every ``srun``, also one that attaches with ``--jobid``. ``SPUR_JOB_ID`` is ``0`` for an ``srun`` that submits its own job, which has no ID yet
      - Client
    * - ``srun_epilog``
      - ``SrunEpilog``
-     - srun node, after step completion
+     - srun node, after the command ended. Not after a signal ended ``srun``, nor if the job never started
      - Client
    * - ``job_submit``
      - ``JobSubmitPlugin``

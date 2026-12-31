@@ -161,7 +161,7 @@ class TestSrunPtyStep:
         assert code == 0, out
         assert "--output/--error are not applied" in out, out
         assert "--chdir does not move a --pty step" in out, out
-        assert "--cpu-bind/--gpu-bind/--label/--mpi/--export are ignored" in out, out
+        assert "--cpu-bind/--gpu-bind/--label/--mpi are ignored" in out, out
 
     def test_step_warnings_are_emitted_exactly_once(self, cluster):
         # The pty path chains both helpers and returns before dispatch_step, so
@@ -404,7 +404,7 @@ class TestSrunPtyStepSupervision:
 
     def test_standalone_pty_job_finishes_when_the_client_is_killed(self, cluster):
         # The client reporting the exit is no longer load-bearing: SIGKILL it
-        # (a closed terminal, `kill -9`) and the controller must still finish
+        # (`kill -9`, a crashed login host) and the controller must still finish
         # the job from the node's own report when the shell exits, instead of
         # leaving the allocation stuck in RUNNING.
         node = cluster.nodes[0]

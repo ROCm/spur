@@ -75,6 +75,7 @@ fn spur_name(name: &str) -> Option<&str> {
 
 pub fn is_written_by_spur(name: &str) -> bool {
     spur_name(name).is_some_and(|name| WRITTEN_BY_SPUR.contains(&name))
+        || matches!(name, "SPURD_NODENAME" | "SLURMD_NODENAME")
 }
 
 /// Accumulator for job environment variables. Handles the `SPUR_` / `SLURM_`

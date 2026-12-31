@@ -129,6 +129,7 @@ Option                  ``sbatch``                               ``salloc``     
 ``--gpus-per-node``     ``SBATCH_GPUS_PER_NODE``                 ``SALLOC_GPUS_PER_NODE``  ``SLURM_GPUS_PER_NODE``
 ``--gpus-per-task``     ``SBATCH_GPUS_PER_TASK``                 ``SALLOC_GPUS_PER_TASK``  ``SLURM_GPUS_PER_TASK``
 ``--gres``              ``SBATCH_GRES``                          ``SALLOC_GRES``           ``SLURM_GRES``
+``--immediate``         \                                        ``SALLOC_IMMEDIATE``      ``SLURM_IMMEDIATE``
 ``--input``             \                                        \                         ``SRUN_INPUT``
 ``--job-name``          ``SBATCH_JOB_NAME``                      \                         ``SLURM_JOB_NAME``
 ``--label``             \                                        \                         ``SLURM_LABELIO``
@@ -472,6 +473,8 @@ patterns for ``--output`` and ``--error``, the token expands to the job ID.
      - ``-W``
      - Block until the job terminates; exit code reflects the job outcome.
        Works with ``--parsable`` (ID printed at submission, then blocks).
+       A restart of the controller or a requeue of the job does not end the wait.
+       Ctrl-C cancels the job; any other signal ends only the wait.
        Also accepted as an ``#SBATCH --wait`` directive in scripts.
    * - ``--k8s[=k0s]``, ``--k8s-name``, ``--k8s-control-plane``
      -

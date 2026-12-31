@@ -1,17 +1,20 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::env_defaults::env_first;
+use crate::interrupt::eprintln;
+use crate::job_runtime::{self, Controller};
 use anyhow::{Context, Result};
 use spur_proto::proto::slurm_agent_client::SlurmAgentClient;
-use spur_proto::proto::slurm_controller_client::SlurmControllerClient;
 use spur_proto::proto::{
-    interactive_input, interactive_output, CancelJobRequest, GetJobRequest, InitSession,
-    InteractiveInput, JobKeepaliveRequest,
+    interactive_input, interactive_output, GetJobRequest, InitSession, InteractiveInput,
+    JobKeepaliveRequest,
 };
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{signal, SignalKind};
+use tonic::Status;
 
 /// Keeps an interactive allocation attended by pinging the controller on a
 /// fixed interval, and stops the pings when dropped. Aborting on `Drop` means
@@ -24,17 +27,13 @@ impl Drop for KeepaliveGuard {
     }
 }
 
-/// Bounds one keepalive ping, and one reconnect, well inside the ping interval
-/// so a hung controller connection cannot stall the loop.
-const KEEPALIVE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Spawn the keepalive loop for `job_id`, pinging the controller at
 /// `controller`. `tool` prefixes the warning printed when a ping fails (e.g.
 /// "salloc", "srun"). A blocking client sends no other traffic, so without
 /// these pings the controller's InactiveLimit reaper would reclaim a live
 /// allocation.
 pub fn spawn_keepalive(
-    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
+    client: Controller,
     controller: String,
     job_id: u32,
     user: String,
@@ -54,8 +53,9 @@ pub fn spawn_keepalive(
                 Ok(()) => warned = false,
                 Err(e) if !warned => {
                     eprintln!(
-                        "{tool}: warning: keepalive to controller failed ({e}); \
-                         allocation may be reaped if this persists"
+                        "{tool}: warning: keepalive to controller failed ({}); \
+                         allocation may be reaped if this persists",
+                        e.message()
                     );
                     warned = true;
                 }
@@ -66,74 +66,20 @@ pub fn spawn_keepalive(
     KeepaliveGuard(handle)
 }
 
-/// Ping the current client. On failure, walk every configured controller and
-/// keep the first rebuilt connection whose ping succeeds.
-///
-/// A client built at submit time never re-runs its auth handshake (a restarted
-/// controller has a new native auth epoch), never re-reads its JWT, and stays
-/// on the endpoint it first dialed. Rebuilding through `connect` on the whole
-/// list is not enough: that stops at the first endpoint that accepts a dial,
-/// and a follower that cannot forward to the leader still accepts one. Adopting
-/// it again would leave every later ping on the same cut-off controller until
-/// the reaper takes a live allocation.
 async fn keepalive_once(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    controller: &str,
+    client: &mut Controller,
+    controllers: &str,
     job_id: u32,
     user: &str,
-) -> Result<(), String> {
-    let first = match ping(client, job_id, user).await {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
+) -> Result<(), Status> {
+    let ping = |mut client: Controller| async move {
+        let user = user.to_string();
+        client
+            .job_keepalive(JobKeepaliveRequest { job_id, user })
+            .await
     };
-    let mut last_ping_err = None;
-    for endpoint in keepalive_endpoints(controller) {
-        let channel = match tokio::time::timeout(
-            KEEPALIVE_RPC_TIMEOUT,
-            spur_client::auth::connect(&endpoint),
-        )
-        .await
-        {
-            Ok(Ok(channel)) => channel,
-            _ => continue,
-        };
-        let mut rebuilt = spur_proto::controller_client(channel);
-        match ping(&mut rebuilt, job_id, user).await {
-            Ok(()) => {
-                *client = rebuilt;
-                return Ok(());
-            }
-            Err(e) => last_ping_err = Some(e),
-        }
-    }
-    Err(last_ping_err.unwrap_or(first))
-}
-
-/// Controllers to try after a failed ping, in configured order. An empty list
-/// still yields the raw string so the dial fails visibly instead of skipping.
-fn keepalive_endpoints(controller: &str) -> Vec<String> {
-    let parsed = spur_client::parse_endpoints(controller);
-    if parsed.is_empty() {
-        vec![controller.to_string()]
-    } else {
-        parsed
-    }
-}
-
-async fn ping(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    user: &str,
-) -> Result<(), String> {
-    let request = client.job_keepalive(JobKeepaliveRequest {
-        job_id,
-        user: user.to_string(),
-    });
-    match tokio::time::timeout(KEEPALIVE_RPC_TIMEOUT, request).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(status)) => Err(status.message().to_string()),
-        Err(_) => Err("timed out".to_string()),
-    }
+    job_runtime::ask(client, controllers, ping).await?;
+    Ok(())
 }
 
 /// The agent's own port, since a cluster may run it anywhere. A node that
@@ -180,7 +126,7 @@ pub fn current_user() -> Result<String> {
 /// when `SPUR_JOB_ID` / `SLURM_JOB_ID` matches *job_id*; otherwise use *known_owner*
 /// when the caller already fetched the job, then `GetJob`; fall back to the local login name.
 pub async fn job_caller_user(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
+    client: &mut Controller,
     job_id: u32,
     known_owner: Option<&str>,
 ) -> Result<String> {
@@ -201,12 +147,16 @@ pub async fn job_caller_user(
     current_user()
 }
 
+/// The job whose environment this process runs in, if any.
+pub(crate) fn surrounding_job() -> Option<u32> {
+    ["SPUR_JOB_ID", "SLURM_JOB_ID"]
+        .iter()
+        .find_map(|name| env_first(&[name])?.trim().parse().ok())
+}
+
 /// Owner from allocation env vars when the exported job id matches *job_id*.
 fn allocation_env_job_user(job_id: u32) -> Option<String> {
-    let env_job_id = std::env::var("SPUR_JOB_ID")
-        .or_else(|_| std::env::var("SLURM_JOB_ID"))
-        .ok()?;
-    if env_job_id.trim().parse::<u32>().ok()? != job_id {
+    if surrounding_job()? != job_id {
         return None;
     }
     let user = std::env::var("SPUR_JOB_USER")
@@ -214,53 +164,6 @@ fn allocation_env_job_user(job_id: u32) -> Option<String> {
         .ok()?;
     let user = user.trim().to_string();
     (!user.is_empty()).then_some(user)
-}
-
-/// Username for cancel RPCs when submit-time ``whoami`` may differ from the
-/// controller's bound owner (for example after JWT submit).
-pub async fn resolve_job_owner_for_cancel(
-    client: &mut SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    submit_user: &str,
-) -> String {
-    match client.get_job(GetJobRequest { job_id }).await {
-        Ok(resp) => {
-            let owner = resp.into_inner().user;
-            if owner.is_empty() {
-                submit_user.to_string()
-            } else {
-                owner
-            }
-        }
-        Err(_) => submit_user.to_string(),
-    }
-}
-
-/// Spawn a Ctrl-C handler that cancels `job_id` and exits 130.
-pub fn install_ctrl_c_cancel(
-    client: SlurmControllerClient<spur_client::auth::AuthChannel>,
-    job_id: u32,
-    submit_user: String,
-    tool: &'static str,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut client = client;
-        if tokio::signal::ctrl_c().await.is_ok() {
-            // process::exit skips RawModeGuard's drop, so a SIGINT that lands
-            // during a PTY session would otherwise leave the terminal raw.
-            let _ = crossterm::terminal::disable_raw_mode();
-            eprintln!("\n{tool}: cancelling job {job_id}...");
-            let cancel_user = resolve_job_owner_for_cancel(&mut client, job_id, &submit_user).await;
-            let _ = client
-                .cancel_job(CancelJobRequest {
-                    job_id,
-                    signal: 2,
-                    user: cancel_user,
-                })
-                .await;
-            std::process::exit(130);
-        }
-    })
 }
 
 /// Propagate the caller's auth token into a child process (allocation shell).
@@ -312,6 +215,7 @@ pub async fn open_interactive_session(
     overlap: bool,
     user: &str,
     container: Option<spur_proto::proto::ContainerSpec>,
+    env: HashMap<String, String>,
     execution_credential: String,
 ) -> std::result::Result<InteractiveSessionHandle, tonic::Status> {
     // Non-TTY stdin (script, pipe, redirect) closes the input stream on EOF, not
@@ -326,7 +230,7 @@ pub async fn open_interactive_session(
             pty: true,
             winsize: Some(winsize),
             argv,
-            env: HashMap::new(),
+            env,
             user: user.to_string(),
             container,
             non_interactive,
@@ -460,6 +364,7 @@ pub async fn run_interactive_session(
         overlap,
         user,
         None,
+        HashMap::new(),
         String::new(),
     )
     .await
@@ -530,7 +435,7 @@ mod tests {
         let err = keepalive_once(&mut client, &format!("http://{addr}"), 55, "alice")
             .await
             .expect_err("both pings are rejected");
-        assert!(err.contains("stale credential"), "{err}");
+        assert!(err.message().contains("stale credential"), "{err}");
     }
 
     // A follower that still accepts the dial but rejects the ping must not be
@@ -578,6 +483,22 @@ mod tests {
             .expect("the reachable controller accepts the keepalive");
 
         assert_eq!(capture.keepalive_peers().len(), 1);
+    }
+
+    #[test]
+    #[serial(env_injection)]
+    fn the_surrounding_job_is_named_by_either_variable() {
+        for (spur, slurm, job) in [
+            ("42", "7", Some(42)),
+            ("", "7", Some(7)),
+            ("none", "7", Some(7)),
+            ("", "", None),
+        ] {
+            let env = EnvGuard::new();
+            env.set("SPUR_JOB_ID", spur);
+            env.set("SLURM_JOB_ID", slurm);
+            assert_eq!(surrounding_job(), job, "{spur:?} {slurm:?}");
+        }
     }
 
     #[tokio::test]
@@ -667,28 +588,6 @@ mod tests {
             msg.contains("failed to look up job owner"),
             "unexpected error: {msg}"
         );
-    }
-
-    #[tokio::test]
-    #[serial(env_injection)]
-    async fn resolve_job_owner_for_cancel_uses_controller_owner() {
-        let _env = EnvGuard::new();
-        let (addr, capture) = mock_controller::spawn().await;
-        capture.set_get_job_user("bound-owner");
-        let mut client = mock_controller::client(addr).await;
-        let user = resolve_job_owner_for_cancel(&mut client, 3, "submit-wire-name").await;
-        assert_eq!(user, "bound-owner");
-    }
-
-    #[tokio::test]
-    #[serial(env_injection)]
-    async fn resolve_job_owner_for_cancel_falls_back_on_get_job_error() {
-        let _env = EnvGuard::new();
-        let (addr, capture) = mock_controller::spawn().await;
-        capture.set_get_job_error(Code::Unavailable);
-        let mut client = mock_controller::client(addr).await;
-        let user = resolve_job_owner_for_cancel(&mut client, 3, "submit-wire-name").await;
-        assert_eq!(user, "submit-wire-name");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::env_defaults::{
     apply_string, env_first,
 };
 use crate::job_opts::{
-    ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
+    AllocWaitOpts, ContainerOpts, JobOpts, PlacementOpts, ProcessOpts, ResourceOpts, CPU_CONFLICT,
 };
 use crate::opt_source::{Source, Sources};
 
@@ -48,6 +48,7 @@ pub(crate) struct InputNames {
     pub(crate) gpus_per_node: Names,
     pub(crate) gpus_per_task: Names,
     pub(crate) exclusive: Names,
+    pub(crate) immediate: Names,
     pub(crate) chdir: Names,
     pub(crate) output: Names,
     pub(crate) error: Names,
@@ -103,6 +104,7 @@ pub(crate) const SBATCH: InputNames = InputNames {
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SBATCH_GPUS_PER_NODE"],
     gpus_per_task: &["SPUR_GPUS_PER_TASK", "SBATCH_GPUS_PER_TASK"],
     exclusive: &["SPUR_EXCLUSIVE", "SBATCH_EXCLUSIVE"],
+    immediate: &[],
     chdir: &[],
     output: &["SPUR_OUTPUT", "SBATCH_OUTPUT"],
     error: &["SPUR_ERROR", "SBATCH_ERROR"],
@@ -157,6 +159,7 @@ pub(crate) const SALLOC: InputNames = InputNames {
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SALLOC_GPUS_PER_NODE"],
     gpus_per_task: &["SPUR_GPUS_PER_TASK", "SALLOC_GPUS_PER_TASK"],
     exclusive: &["SPUR_EXCLUSIVE", "SALLOC_EXCLUSIVE"],
+    immediate: &["SPUR_IMMEDIATE", "SALLOC_IMMEDIATE"],
     chdir: &[],
     output: &[],
     error: &[],
@@ -229,6 +232,7 @@ pub(crate) const SRUN: InputNames = InputNames {
     gpus_per_node: &["SPUR_GPUS_PER_NODE", "SLURM_GPUS_PER_NODE"],
     gpus_per_task: &["SPUR_GPUS_PER_TASK", "SLURM_GPUS_PER_TASK"],
     exclusive: &["SPUR_EXCLUSIVE", "SLURM_EXCLUSIVE"],
+    immediate: &["SPUR_IMMEDIATE", "SLURM_IMMEDIATE"],
     chdir: &[
         "SPUR_REMOTE_CWD",
         "SPUR_WORKING_DIR",
@@ -349,6 +353,16 @@ fn apply_nodelist(names: &InputNames, sources: &mut Sources, placement: &mut Pla
     }
 }
 
+/// [`apply`] for the options only salloc and srun have.
+pub(crate) fn apply_alloc_wait(
+    names: &InputNames,
+    sources: &mut Sources,
+    wait: &mut AllocWaitOpts,
+) -> Result<()> {
+    let immediate = &mut wait.immediate;
+    apply_parsed_opt(sources, "immediate", names.immediate, immediate)
+}
+
 /// [`apply`] for the options only sbatch and srun have.
 pub(crate) fn apply_process(
     names: &InputNames,
@@ -383,7 +397,7 @@ mod tests {
                 job_name partition account qos reservation time nodelist exclude constraint
                 req_switch wait4switch nodes ntasks ntasks_per_node cpus_per_task mem
                 mem_per_cpu cpus_per_gpu mem_per_gpu gres gpus gpus_per_node gpus_per_task
-                exclusive chdir output error export container_image array distribution
+                exclusive immediate chdir output error export container_image array distribution
                 no_requeue open_mode requeue script_placement spread_job wait mpi cpu_bind
                 gpu_bind label input overlap prolog epilog
             )

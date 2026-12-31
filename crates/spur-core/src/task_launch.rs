@@ -256,22 +256,30 @@ pub fn localize_gpu_selectors(env: &mut HashMap<String, String>, fenced_gpus: &[
     }
 }
 
+const GPU_INDEX_SELECTORS: [&str; 5] = [
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "ZE_AFFINITY_MASK",
+];
+const NVIDIA_CONTAINER_SELECTOR: &str = "NVIDIA_VISIBLE_DEVICES";
+
+/// Whether a GPU runtime chooses its devices by this variable.
+pub fn is_gpu_selector(name: &str) -> bool {
+    GPU_INDEX_SELECTORS.contains(&name) || name == NVIDIA_CONTAINER_SELECTOR
+}
+
 /// Hide all GPUs from the common vendor runtimes for a zero-GPU job.
 ///
 /// Unset/empty isn't reliably "no devices", so each selector gets a deny token:
 /// `-1` for the ROCm/CUDA/Level-Zero index selectors, `void` for
 /// nvidia-container-runtime, empty for Spur's own `SPUR_JOB_GPUS`. Advisory.
 pub fn gpu_deny_visibility(target: &mut HashMap<String, String>) {
-    for var in [
-        "ROCR_VISIBLE_DEVICES",
-        "HIP_VISIBLE_DEVICES",
-        "CUDA_VISIBLE_DEVICES",
-        "GPU_DEVICE_ORDINAL",
-        "ZE_AFFINITY_MASK",
-    ] {
+    for var in GPU_INDEX_SELECTORS {
         target.insert(var.to_string(), "-1".to_string());
     }
-    target.insert("NVIDIA_VISIBLE_DEVICES".to_string(), "void".to_string());
+    target.insert(NVIDIA_CONTAINER_SELECTOR.to_string(), "void".to_string());
     target.insert("SPUR_JOB_GPUS".to_string(), String::new());
 }
 

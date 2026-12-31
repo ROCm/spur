@@ -1576,6 +1576,14 @@ pub(crate) fn record_executor_failure(
     }
 }
 
+/// A step's output outlives its failed launch, as it does a step that ran: it holds
+/// the reason srun shows, and goes with the job's folder.
+fn clear_spool_of_failed_launch(job_id: u32, step_id: spur_core::step::StepId) {
+    if spur_core::step::owns_job_lifetime(step_id) {
+        crate::executor::cleanup_job_spool(job_id);
+    }
+}
+
 /// The workload ran, so this stays out of the failure file, which the agent
 /// reads as "the script never started".
 fn report_error_after_launch(
@@ -2980,11 +2988,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
             // — but they must be, or the session is never prunable.
             let _ = std::fs::remove_file(&socket_path);
             record_launch_failure(&session_dir, &stderr_path, fail_uid, fail_gid, &error);
-            if spur_core::step::owns_job_lifetime(step_id) {
-                crate::executor::cleanup_job_spool(job_id);
-            } else {
-                crate::executor::cleanup_step_spool(job_id, step_id);
-            }
+            clear_spool_of_failed_launch(job_id, step_id);
             return Err(error);
         }
     }
@@ -2994,11 +2998,7 @@ async fn supervise_process(args: &[String], cgroup_root: &Path) -> anyhow::Resul
         if let Some(rootfs_mode) = container_rootfs_mode.as_ref() {
             crate::container::cleanup_rootfs(&rootfs_base(job_id, step_id), rootfs_mode);
         }
-        if spur_core::step::owns_job_lifetime(step_id) {
-            crate::executor::cleanup_job_spool(job_id);
-        } else {
-            crate::executor::cleanup_step_spool(job_id, step_id);
-        }
+        clear_spool_of_failed_launch(job_id, step_id);
     };
     // Before the workload execs: the ranks look the server up through the
     // environment this folds into the launch.
@@ -8721,6 +8721,19 @@ mod tests {
         pty_step_id: Option<spur_core::step::StepId>,
         configure: impl FnOnce(&mut StepdLaunchSpec, &Path),
     ) -> SupervisedAllocation {
+        start_supervised(SUPERVISED_JOB_ID, step_id, |spec, state_dir| {
+            spec.allocation_only = true;
+            spec.pty_step_id = pty_step_id;
+            configure(spec, state_dir);
+        })
+        .await
+    }
+
+    async fn start_supervised(
+        job_id: u32,
+        step_id: spur_core::step::StepId,
+        configure: impl FnOnce(&mut StepdLaunchSpec, &Path),
+    ) -> SupervisedAllocation {
         let state_dir = tempfile::tempdir().expect("state dir");
         let store = StepdStore::new(state_dir.path());
         create_private_dir_all(store.root()).expect("create runtime dir");
@@ -8738,15 +8751,12 @@ mod tests {
             serde_json::from_str::<AgentNotification>(&line).expect("decode notice")
         });
 
-        let job_id = SUPERVISED_JOB_ID;
         let run_attempt = SUPERVISED_RUN_ATTEMPT;
         let mut spec = launch_spec();
         spec.job_id = job_id;
         spec.step_id = step_id;
         spec.run_attempt = run_attempt;
-        spec.allocation_only = true;
         spec.work_dir = state_dir.path().display().to_string();
-        spec.pty_step_id = pty_step_id;
         configure(&mut spec, state_dir.path());
         let capability = spec.capability.clone();
         let spec_path = state_dir.path().join("launch.json");
@@ -8833,6 +8843,41 @@ mod tests {
             !epilog_failed,
             "a terminal placeholder must leave the node epilog to the step owning the job"
         );
+    }
+
+    #[tokio::test]
+    async fn a_step_that_cannot_start_leaves_the_reason_where_srun_reads_it() {
+        // Not the shared job id: another test's teardown clears that job's folder.
+        let (job_id, step_id) = (987_655, 3);
+        let step = start_supervised(job_id, step_id, |spec, state_dir| {
+            let output = crate::executor::open_step_output_files_under(
+                &crate::executor::default_job_spool_candidates(),
+                job_id,
+                step_id,
+                spec.uid,
+                spec.gid,
+            )
+            .unwrap_or_else(|error| panic!("step output: {error}"));
+            spec.open_mode = Some("append".into());
+            spec.stdout_path = output.stdout_path.display().to_string();
+            spec.stderr_path = output.stderr_path.display().to_string();
+            spec.stdin_path = state_dir.join("no-such-input").display().to_string();
+        })
+        .await;
+
+        start_job(&step.handle, "agent-1".into())
+            .await
+            .expect("release the step");
+        let error = step
+            .supervisor
+            .await
+            .expect("supervisor task")
+            .expect_err("its input is missing");
+
+        let shown = crate::executor::existing_step_output_path(job_id, step_id, true)
+            .map(|path| fs::read_to_string(path).expect("read the step's error stream"));
+        crate::executor::cleanup_job_spool(job_id);
+        assert_eq!(shown, Some(format!("spurstepd: {error}\n")));
     }
 
     fn executable_script(dir: &Path, name: &str, body: &str) -> String {
