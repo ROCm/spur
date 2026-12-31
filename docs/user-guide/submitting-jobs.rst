@@ -300,7 +300,8 @@ starts, and from then ``BatchHost=`` names the first allocated node, the one a
 Nodes managed by the Kubernetes operator launch only SpurJobs, one Pod per node,
 so a batch job never runs on them, whatever its placement: it runs on other nodes
 in its partition, and waits with a reason saying so when there are too few.
-Submitting one whose ``--nodelist`` leaves too few other nodes fails.
+Submitting one whose ``--nodelist`` leaves too few other nodes fails. The same
+goes for ``salloc`` and ``srun``.
 
 Common Options
 --------------

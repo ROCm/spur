@@ -711,6 +711,36 @@ fn a_node_held_by_the_legacy_cluster_is_never_freed_by_preemption() {
     assert_eq!(selected(&f, &request(1, 0)), None);
 }
 
+/// A trial runs on a copy of the job, which has to refuse the nodes that the job refuses.
+#[test]
+fn nothing_is_evicted_from_a_node_that_refuses_the_job() {
+    use spur_core::launch_contract::{BehaviorId, Column};
+
+    let mut f = Fixture::new(4);
+    f.nodes[0].source = spur_core::node::NodeSource::Kubernetes {
+        namespace: "spur".into(),
+    };
+    f.hold(7, 4, 0, &[], true);
+    let on_the_virtual_node = |spec: JobSpec| {
+        let incoming = Job::new(999, spec);
+        selected(&f, &incoming)
+    };
+    for column in Column::all() {
+        let refused = BehaviorId::NeedsNativeNodes.expected(column).value;
+        assert_eq!(
+            on_the_virtual_node(column.reference_spec()),
+            (!refused).then(|| HashSet::from([7])),
+            "{column:?}"
+        );
+    }
+    let clients = JobSpec {
+        argv: vec!["true".into()],
+        origin: Some(spur_core::job::JobOrigin::Client),
+        ..Default::default()
+    };
+    assert_eq!(on_the_virtual_node(clients), None);
+}
+
 #[test]
 fn free_capacity_causes_no_eviction() {
     let mut f = Fixture::new(4);

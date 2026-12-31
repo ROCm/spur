@@ -674,7 +674,13 @@ impl BackfillScheduler {
                     .any(|n| placement.is_listed(&n.name) && handoffs.hides(job, &n.name))
         };
 
-        if placement.additive_listed_node_unavailable(nodes.iter(), reservations, now, &required)
+        if placement.listed_node_refusal(nodes).is_some()
+            || placement.additive_listed_node_unavailable(
+                nodes.iter(),
+                reservations,
+                now,
+                &required,
+            )
             || listed_node_hidden()
         {
             return Vec::new();
@@ -5959,6 +5965,25 @@ mod tests {
             schedule_with_placement_default(&runner_job(2, 1, None), &nodes, ScriptPlacement::Auto);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].nodes, ["node002"]);
+    }
+
+    #[test]
+    fn a_job_waits_rather_than_start_without_a_node_it_names() {
+        let mut nodes = make_nodes(3);
+        nodes[0].source = NodeSource::Kubernetes {
+            namespace: "spur".into(),
+        };
+        let mut salloc = runner_job(1, 2, None);
+        salloc.spec.interactive = true;
+        salloc.spec.nodelist = Some("node001".into());
+        let place =
+            |nodes: &[Node]| schedule_with_placement_default(&salloc, nodes, ScriptPlacement::Auto);
+        assert!(place(&nodes).is_empty());
+
+        nodes[0].source = NodeSource::NativeHost;
+        let assignments = place(&nodes);
+        assert_eq!(assignments.len(), 1);
+        assert!(assignments[0].nodes.contains(&"node001".to_string()));
     }
 
     #[test]

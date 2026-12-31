@@ -178,7 +178,7 @@ impl<'a> ClusterState<'a> {
                 && in_scope(node)
                 && placement.has_features(node)
                 && reservation.is_none_or(|r| r.covers_node(&node.name))
-                && !(node.is_kubernetes() && job.spec.needs_native_nodes())
+                && job.spec.node_refusal(node).is_none()
         })
     }
 
@@ -328,6 +328,7 @@ impl FabricSchedulingContext {
 
 #[cfg(test)]
 mod tests {
+    use spur_core::node::NodeSource;
     use spur_core::topology::{
         SwitchConfig, Topology, TopologySet, TopologyTree, DEFAULT_TOPOLOGY,
     };
@@ -659,6 +660,26 @@ mod tests {
         assert!(
             blocks(&additive, Some("all")),
             "other block nodes are still candidates"
+        );
+
+        let mut refusing = nodes.clone();
+        for node in &mut refusing[..2] {
+            node.source = NodeSource::Kubernetes {
+                namespace: "spur".into(),
+            };
+        }
+        let salloc = job("all", 1, |spec| spec.interactive = true);
+        assert!(blocks(&salloc, Some("all")));
+        assert!(
+            !matches!(
+                ClusterState {
+                    nodes: &refusing,
+                    ..state
+                }
+                .topology_shape(&salloc, Some("all")),
+                Some(TopologyShape::EnforcedBlocks(_))
+            ),
+            "no node in a block can run it"
         );
 
         let both = job("gpu,cpu", 1, plain);

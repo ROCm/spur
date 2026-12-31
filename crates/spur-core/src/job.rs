@@ -1045,10 +1045,6 @@ impl JobSpec {
         by_task.max(by_gpu).max(by_node)
     }
 
-    pub fn needs_native_nodes(&self) -> bool {
-        self.launch_kind().needs_native_nodes()
-    }
-
     /// Whether this job's nodes must honor its placement rather than read it off
     /// the script, as an agent without the `script-placement` capability does.
     pub fn needs_placement_aware_agents(
@@ -2736,23 +2732,6 @@ mod tests {
             ..runner_spec(2, Some(BatchHost))
         };
         assert!(!srun.needs_placement_aware_agents(Auto));
-    }
-
-    #[test]
-    fn every_batch_job_needs_native_nodes() {
-        use crate::script_placement::ScriptPlacement::AllNodes;
-
-        assert!(runner_spec(1, None).needs_native_nodes());
-        assert!(runner_spec(2, Some(AllNodes)).needs_native_nodes());
-        let spurjob = JobSpec {
-            script: None,
-            argv: vec!["./train".into()],
-            ..runner_spec(2, None)
-        };
-        assert!(
-            !spurjob.needs_native_nodes(),
-            "a SpurJob carries no script, so the operator can launch it"
-        );
     }
 
     #[test]

@@ -272,12 +272,10 @@ decides once per run at dispatch (`script_placement::resolve_run_placement`) and
 records it in `WalOperation::JobStart.resolved_placement`; `LaunchJobRequest`
 carries it as `script_placement` (empty from older controllers).
 
-1. A batch job (`JobSpec::needs_native_nodes`) never runs on K8s virtual nodes:
-   their agents launch only SpurJobs, which carry no script. It is not eligible
-   for them (`NodePlacement::eligible`), waits as `BadConstraints` with
-   `BATCH_SCRIPT_K8S_UNSUPPORTED` while too few other nodes exist, submit
-   rejects a `--nodelist` that leaves too few (`validate_batch_nodelist`), and
-   dispatch holds a run that still includes one.
+1. A batch job never runs on K8s virtual nodes: their agents launch only SpurJobs,
+   which carry no script. The scheduler keeps it off them (`JobSpec::node_refusal`,
+   see [node matching](../scheduler/scheduling.md#node-matching)), and dispatch
+   holds a run that still includes one.
 2. Otherwise `JobSpec.script_placement`, else `[controller] script_placement`
    (default `auto`). `auto` is a text scan: `BatchHost` when the script itself
    calls `srun`, `mpirun`, or `mpiexec`. srun and salloc jobs always use the

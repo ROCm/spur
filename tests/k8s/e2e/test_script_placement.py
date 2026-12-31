@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""E2E tests that batch scripts stay off Kubernetes operator nodes while SpurJobs run on every node."""
+"""E2E tests that Kubernetes operator nodes run SpurJobs, and no other job."""
 
 import dataclasses
 import re
@@ -19,6 +19,9 @@ from k8s_cluster import (
 
 BATCH_SCRIPT_K8S_UNSUPPORTED = (
     "batch scripts cannot run on K8s virtual agents, which launch only SpurJobs"
+)
+JOB_K8S_UNSUPPORTED = (
+    "this job cannot run on K8s virtual agents, which launch only SpurJobs"
 )
 
 
@@ -88,6 +91,16 @@ class TestScriptPlacementOnK8s:
 
         assert BATCH_SCRIPT_K8S_UNSUPPORTED in out, out
         assert "Submitted batch job" not in out, out
+        assert not out.rstrip().endswith("exit=0"), out
+
+    @pytest.mark.parametrize("command", ["srun", "salloc"])
+    def test_an_allocation_pinned_to_a_k8s_node_is_refused(self, cluster, command):
+        nodes = _node_names(cluster)
+        assert nodes, "needs a registered node"
+
+        out = _spur(cluster, f"{command} --nodelist={nodes[0]} true")
+
+        assert JOB_K8S_UNSUPPORTED in out, out
         assert not out.rstrip().endswith("exit=0"), out
 
     def test_an_unpinned_batch_job_waits_and_says_why(self, cluster):

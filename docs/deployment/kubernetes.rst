@@ -187,6 +187,11 @@ Apply with ``kubectl``:
 
 The operator watches SpurJob resources, submits them to the controller, and updates status fields as the job progresses.
 
+The nodes that the operator serves run only SpurJobs. A job submitted with ``sbatch``, ``salloc``,
+``srun`` or REST runs on the native nodes of its partition. It waits with a reason saying so while
+there are too few of them, and is refused at submit if its ``--nodelist`` leaves too few.
+``[health]`` checks skip these nodes too.
+
 ``gpus.count`` is per node, as with ``--gpus-per-node``. ``cpusPerTask`` is optional: a job
 that leaves it out is sized like ``srun`` without ``-c``, so ``def_cpu_per_gpu`` applies to a
 GPU job (:doc:`partitioning`) and any other job gets one CPU per task. A value of 1 or more is
@@ -214,9 +219,8 @@ Kubernetes copies a set limit into an unset request, so giving such a pod a limi
 it request the node's whole memory and could make the kubelet reject a second such pod. The pod's
 CPU request remains the only sizing for a job without ``--mem``.
 
-Steps that ask for their own share (``srun`` with ``-c``, ``--mem*``,
-``--cpus-per-gpu`` or ``--gpus*`` inside an allocation) are not supported on
-Kubernetes-backed nodes and are refused; plain steps run as before.
+``srun`` steps are not supported on Kubernetes-backed nodes, whether or not they ask for a share
+of their own.
 
 Operator connection to the controller
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

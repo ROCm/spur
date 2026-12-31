@@ -13,6 +13,29 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Jobs on Kubernetes operator nodes
+---------------------------------
+
+Nodes managed by the Kubernetes operator launch only SpurJobs. The scheduler
+already kept batch jobs off them (:ref:`upgrading-k8s-batch-jobs`) and now does
+the same for ``salloc`` and ``srun``. Such a job was placed there, refused at
+launch, and tried again. It now runs on native nodes, or waits with a reason that
+says so when there are too few. A ``--nodelist`` that leaves it too few native
+nodes is refused at submit.
+
+The same goes for a gRPC client that submits a command without a script. If it
+sends no credential, it has to set ``JobSpec.origin`` to ``JOB_ORIGIN_CLIENT``:
+the controller cannot tell its job from a SpurJob otherwise.
+
+SpurJobs still run there, also those that were waiting during the upgrade and
+those of an operator that is not upgraded yet.
+
+``[health]`` checks no longer go to these nodes. They never ran there, but each
+one took a place under ``max_unavailable``, and a node that stayed busy for
+``max_wait_secs`` was drained for it. Checks that an older controller left waiting
+stay in the queue: remove the jobs named ``_spur-health.<number>.<node>`` with
+``scancel``.
+
 Time limits of sbatch
 ---------------------
 

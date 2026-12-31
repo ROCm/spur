@@ -756,8 +756,8 @@ pub fn placement_job(job: &Job) -> Job {
     copy
 }
 
-/// [`placement_job`] for the job being placed, which also keeps what placement reads
-/// off its batch script: the launcher scan, as a stand-in, but never the script.
+/// [`placement_job`] for the job being placed, which also keeps what decides whether a node can
+/// run it: its launch flags, its submitter, and a stand-in for its script with the same launcher scan.
 fn request_job(job: &Job) -> Job {
     let s = &job.spec;
     let mut copy = placement_job(job);
@@ -770,6 +770,7 @@ fn request_job(job: &Job) -> Job {
     copy.spec.mpi = s.mpi.clone();
     copy.spec.srun_job = s.srun_job;
     copy.spec.interactive = s.interactive;
+    copy.spec.origin = s.origin;
     copy
 }
 

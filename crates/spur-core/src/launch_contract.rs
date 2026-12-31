@@ -9,7 +9,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use crate::job::JobSpec;
+use crate::job::{JobOrigin, JobSpec};
 use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::launch_kind::{AllocationOrigin, LaunchKind};
 
@@ -51,8 +51,6 @@ pub enum Change {
     SallocK8sKeepsHeldLaunch,
     /// salloc will complete its job with the shell's exit status instead of cancelling it.
     SallocCompletesWithShellExit,
-    /// Only jobs the Kubernetes operator submitted will run on its virtual nodes.
-    VirtualNodesOnlyForOperatorJobs,
 }
 
 /// A kind-dependent behavior: one row of the contract.
@@ -159,8 +157,9 @@ impl Column {
     }
 
     /// The smallest spec of this column: one task on one node, a script that launches no steps
-    /// (a workload runs `argv` instead), and for a cluster column a one-control-plane cluster on
-    /// whole nodes. Tests set the owner and whatever else their case needs.
+    /// (a workload runs `argv` instead, and is a SpurJob's), and for a cluster column a
+    /// one-control-plane cluster on whole nodes. Tests set the owner and whatever else their case
+    /// needs.
     pub fn reference_spec(self) -> JobSpec {
         let mut spec = JobSpec {
             name: "reference".into(),
@@ -169,6 +168,7 @@ impl Column {
             cpus_per_task: 1,
             work_dir: "/tmp".into(),
             script: Some("#!/bin/bash\ntrue\n".into()),
+            origin: Some(JobOrigin::Client),
             ..Default::default()
         };
         match self.kind {
@@ -181,6 +181,7 @@ impl Column {
             LaunchKind::Workload => {
                 spec.script = None;
                 spec.argv = vec!["true".into()];
+                spec.origin = Some(JobOrigin::K8sOperator);
             }
         }
         if self.cluster {
@@ -255,9 +256,11 @@ impl BehaviorId {
                 LaunchKind::Batch => {
                     yes("a virtual node's agent launches only SpurJob Pods, never a script")
                 }
-                LaunchKind::Allocation(_) | LaunchKind::Workload => {
-                    no("virtual nodes take every job but a batch script")
-                        .changing(Change::VirtualNodesOnlyForOperatorJobs)
+                LaunchKind::Allocation(_) => {
+                    yes("a virtual node's agent can neither register nor hold an allocation")
+                }
+                LaunchKind::Workload => {
+                    no("a SpurJob runs as Pods there; `JobSpec::origin` keeps other commands away")
                 }
             },
             Self::ClientAttached => match kind {
@@ -523,7 +526,7 @@ mod tests {
             let mut run = Job::new(1, spec.clone());
             run.srun_step_dispatch = kind.registers_allocation(true);
             let decided = match behavior {
-                BehaviorId::NeedsNativeNodes => Some(kind.needs_native_nodes()),
+                BehaviorId::NeedsNativeNodes => Some(spec.virtual_node_refusal().is_some()),
                 BehaviorId::ClientAttached => Some(kind.client_attached()),
                 // RequeueJob checks the cluster request separately, with its own error.
                 BehaviorId::RequeueAllowed => {
@@ -579,16 +582,14 @@ mod tests {
                 Change::SallocRegistersAllocation => 0,
                 Change::SallocK8sKeepsHeldLaunch => 1,
                 Change::SallocCompletesWithShellExit => 2,
-                Change::VirtualNodesOnlyForOperatorJobs => 3,
             }
         }
         let changes = [
             Change::SallocRegistersAllocation,
             Change::SallocK8sKeepsHeldLaunch,
             Change::SallocCompletesWithShellExit,
-            Change::VirtualNodesOnlyForOperatorJobs,
         ];
-        assert_eq!(changes.map(position), [0, 1, 2, 3]);
+        assert_eq!(changes.map(position), [0, 1, 2]);
         for change in changes {
             assert!(
                 every_cell()
