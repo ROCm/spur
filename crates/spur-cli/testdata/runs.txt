@@ -316,3 +316,17 @@ srun --jobid=42 --overlap bash | SIGTERM while the command runs
     > InteractiveSession in the user's environment
     > CompleteJobStep step=4242 cancelled
     exit 143
+SPUR_JOB_ID=42 srun hostname | SIGTERM while the epilog of a step runs
+    $ prolog job=42
+    $ epilog job=42
+    exit 143
+SPUR_JOB_ID=42 srun --pty bash | SIGHUP while the epilog of a step runs
+    $ prolog job=42
+    $ epilog job=42
+    > InteractiveSession in the user's environment
+    exit 129
+srun --jobid=42 --overlap bash | SIGINT while the epilog runs
+    $ prolog job=42
+    $ epilog job=42
+    > InteractiveSession in the user's environment
+    exit 130

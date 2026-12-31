@@ -39,7 +39,7 @@ Kind-dependent decisions follow the launch-kind rule in
   COMPLETED, or that the controller does not know it, only when it sees it twice.
 - A command that has a job or a step to give back must not die on the way there: import
   `interrupt::eprintln` (the standard one panics when the terminal is gone), and record an open
-  step in `OpenStep` for `or_give_up_step`.
+  step in `OpenStep`, inside `or_give_up_step`.
 - `-c` is sent as 0 when unset so a partition's or `[scheduler]`'s
   `def_cpu_per_gpu` can size the job.
 - `ResourceOpts::settle_conflicts` applies Slurm's option-source rule
@@ -110,7 +110,8 @@ General CLI > env > defaults ordering is in
 
 - Once a command has caught a signal, the signal's default action never comes back, so a
   dropped `interrupt::Signals` leaves a process that ignores SIGTERM. Keep a `CancelsJob` for
-  as long as the command lives.
+  as long as the command lives, and do what follows a step, such as the srun epilog, inside
+  `or_give_up_step`.
 
 ## Security
 

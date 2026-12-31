@@ -257,13 +257,18 @@ async fn run_session(
     for warning in warnings {
         eprintln!("{warning}");
     }
-    let ended = open_session(args, job_id, node).await;
-    // Also after a failure, to pair the prolog.
-    run_srun_epilog(hooks, job_id, work_dir).await;
+    let open = OpenStep::default();
+    let session = async {
+        let ended = open_session(args, job_id, node, &open).await;
+        // Also after a failure, to pair the prolog.
+        run_srun_epilog(hooks, job_id, work_dir).await;
+        ended
+    };
+    let ended = or_give_up_step(&args.controller, job_id, &open, session).await;
     std::process::exit(ended?);
 }
 
-async fn open_session(args: &SrunArgs, job_id: u32, node: String) -> Result<i32> {
+async fn open_session(args: &SrunArgs, job_id: u32, node: String, open: &OpenStep) -> Result<i32> {
     let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
@@ -284,10 +289,7 @@ async fn open_session(args: &SrunArgs, job_id: u32, node: String) -> Result<i32>
         env,
         session: PtySession::Extra,
     };
-    let open = OpenStep::default();
-    let give_up = client.clone();
-    let session = run_interactive_pty(&mut client, job_id, &user, step, &open);
-    or_give_up_step(give_up, &args.controller, job_id, &user, &open, session).await
+    run_interactive_pty(&mut client, job_id, &user, step, open).await
 }
 
 fn validate_step_constraints(constraint: Option<&str>, step_mode: bool) -> Result<()> {
@@ -732,7 +734,7 @@ struct StepDispatchParams<'a> {
     resources: Option<StepResources>,
     /// Closed once its end is known, so that a signal can give it up until then: also while it
     /// waits for its share, which leaves it runnable.
-    open_step: OpenStep,
+    open: &'a OpenStep,
 }
 
 /// Backoff and notices for a step whose share is busy, as Slurm's srun prints them.
@@ -923,7 +925,7 @@ async fn dispatch_step(
         .context("failed to create job step")?
         .into_inner();
     let step_id = created.step_id;
-    params.open_step.set(Some(step_id));
+    params.open.open(client, params.user, step_id);
     let execution_credential = created.execution_credential;
 
     for warning in step_unsupported_warnings(args) {
@@ -970,7 +972,7 @@ async fn dispatch_step(
     let resp = loop {
         match run_step_with_retry(client, run_step_req.clone(), &args.controller).await {
             Ok(resp) => {
-                params.open_step.set(None);
+                params.open.close();
                 if let Some(notice) = step_created_notice(&wait, job_id, step_id) {
                     eprintln!("{notice}");
                 }
@@ -979,7 +981,7 @@ async fn dispatch_step(
             Err(status) if is_busy_share(&status) => {
                 if limit.is_over() {
                     give_up_step(client, &args.controller, job_id, step_id, params.user).await;
-                    params.open_step.set(None);
+                    params.open.close();
                     anyhow::bail!("step {job_id}.{step_id} {limit}");
                 }
                 if let Some(line) = wait.notice(std::time::Instant::now()) {
@@ -992,10 +994,10 @@ async fn dispatch_step(
                 // have left the step running, so its real outcome is kept instead.
                 if never_launched(&status) {
                     give_up_step(client, &args.controller, job_id, step_id, params.user).await;
-                    params.open_step.set(None);
+                    params.open.close();
                     anyhow::bail!("{}", status.message());
                 }
-                params.open_step.set(None);
+                params.open.close();
                 anyhow::bail!("RunStep dispatch failed: {status}");
             }
         }
@@ -1236,7 +1238,7 @@ async fn run_standalone_srun(
             mpi,
             user: &owner,
             resources: None,
-            open_step: OpenStep::default(),
+            open: &OpenStep::default(),
         };
         let dispatch_result = dispatch_step(&mut client, job_id, &step_params).await;
         let exit_code = match &dispatch_result {
@@ -1742,7 +1744,7 @@ pub(crate) async fn run_interactive_pty(
                     }
                 };
 
-                open.set(Some(step_resp.step_id));
+                open.open(ctrl, user, step_resp.step_id);
                 effective_container = step_resp.container.clone();
                 if step_resp.node_addr.is_empty() {
                     break 'session Err(anyhow::anyhow!(
@@ -1844,10 +1846,10 @@ pub(crate) async fn run_interactive_pty(
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("interactive session failed after retries")))
     };
 
-    if let Some(step_id) = open.get() {
+    if let Some(step_id) = open.id() {
         let exit_code = interactive_exit_code(&outcome);
         complete_interactive_step(ctrl, job_id, step_id, exit_code, user).await;
-        open.set(None);
+        open.close();
     }
 
     outcome
@@ -1991,7 +1993,31 @@ async fn run_as_step(
     if let StepDispatchKind::Interactive { node } = step_dispatch_kind(args) {
         return run_session(args, sources, job_id, node, hooks, work_dir).await;
     }
+    let open = OpenStep::default();
+    let step = async {
+        match run_buffered_step(args, sources, job_id, work_dir, step_mpi, &open).await {
+            Ok(StepDispatchResult { step_id, exit_code }) => {
+                let ended = Ended::exited(exit_code);
+                finish(job_id, Some(step_id), ended, hooks, work_dir).await
+            }
+            Err(error) => {
+                // To pair the prolog.
+                run_srun_epilog(hooks, job_id, work_dir).await;
+                Err(error)
+            }
+        }
+    };
+    or_give_up_step(&args.controller, job_id, &open, step).await
+}
 
+async fn run_buffered_step(
+    args: &SrunArgs,
+    sources: &Sources,
+    job_id: u32,
+    work_dir: &str,
+    step_mpi: &str,
+    open: &OpenStep,
+) -> Result<StepDispatchResult> {
     let channel = spur_client::auth::connect(&args.controller)
         .await
         .context("failed to connect to spurctld")?;
@@ -2026,18 +2052,9 @@ async fn run_as_step(
         mpi: step_mpi,
         user: &user,
         resources,
-        open_step: OpenStep::default(),
+        open,
     };
-    let open = &step_params.open_step;
-    let give_up = client.clone();
-    let step = dispatch_step(&mut client, job_id, &step_params);
-    let ended = or_give_up_step(give_up, &args.controller, job_id, &user, open, step).await;
-    if ended.is_err() {
-        run_srun_epilog(hooks, job_id, work_dir).await;
-    }
-    let StepDispatchResult { step_id, exit_code } = ended?;
-    let ended = Ended::exited(exit_code);
-    finish(job_id, Some(step_id), ended, hooks, work_dir).await
+    dispatch_step(&mut client, job_id, &step_params).await
 }
 
 fn load_hooks_config() -> HooksConfig {
@@ -4074,7 +4091,11 @@ mod tests {
         }
     }
 
-    fn step_params<'a>(args: &'a SrunArgs, io: &'a ResolvedIoPaths) -> StepDispatchParams<'a> {
+    fn step_params<'a>(
+        args: &'a SrunArgs,
+        io: &'a ResolvedIoPaths,
+        open: &'a OpenStep,
+    ) -> StepDispatchParams<'a> {
         StepDispatchParams {
             args,
             explicit_num_nodes: None,
@@ -4084,7 +4105,7 @@ mod tests {
             mpi: spur_core::mpi::MPI_NONE,
             user: "tester",
             resources: None,
-            open_step: OpenStep::default(),
+            open,
         }
     }
 
@@ -4115,7 +4136,7 @@ mod tests {
             mpi: spur_core::mpi::MPI_NONE,
             user: "tester",
             resources: None,
-            open_step: OpenStep::default(),
+            open: &OpenStep::default(),
         };
         dispatch_step(client, 1, &params).await
     }
@@ -4693,18 +4714,19 @@ mod tests {
             let mut client = crate::mock_controller::client(addr).await;
             let (args, _) = parse_srun(&["srun", "hostname"]);
             let io = empty_io();
-            let params = step_params(&args, &io);
+            let open = OpenStep::default();
+            let params = step_params(&args, &io, &open);
             (0..refusals).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));
             let running = capture.gate_next_run_step();
             let while_it_runs = async {
                 running.wait_entered().await;
-                assert_eq!(params.open_step.get(), Some(mock_step));
+                assert_eq!(open.id(), Some(mock_step));
                 running.release();
             };
             let step = dispatch_step(&mut client, 1, &params);
             let (ended, ()) = tokio::join!(step, while_it_runs);
             ended.expect("the step ran");
-            assert_eq!(params.open_step.get(), None);
+            assert_eq!(open.id(), None);
         }
     }
 
@@ -4719,16 +4741,17 @@ mod tests {
         let mut client = crate::mock_controller::client(addr).await;
         let (args, _) = parse_srun(&["srun", "hostname"]);
         let io = empty_io();
-        let params = step_params(&args, &io);
+        let open = OpenStep::default();
+        let params = step_params(&args, &io, &open);
         let while_it_closes = async {
             closing.wait_entered().await;
-            assert!(params.open_step.get().is_some());
+            assert!(open.id().is_some());
             closing.release();
         };
         let step = dispatch_step(&mut client, 1, &params);
         let (ended, ()) = tokio::join!(step, while_it_closes);
         ended.expect_err("the controller refused it");
-        assert_eq!(params.open_step.get(), None);
+        assert_eq!(open.id(), None);
     }
 
     /// As after a restart under native auth, between two tries of a step that finds no room.
@@ -4944,7 +4967,7 @@ mod tests {
             mpi: spur_core::mpi::MPI_NONE,
             user: "tester",
             resources: None,
-            open_step: OpenStep::default(),
+            open: &OpenStep::default(),
         };
 
         let result = dispatch_step(&mut client, 1, &params).await.unwrap();

@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -52,12 +53,17 @@ enum Interrupt {
     Waiting(Signal),
     /// While the shell, the command or the step runs.
     Running(Signal),
+    /// While the epilog runs, which then takes longer than anyone wants to wait.
+    Epilog(Signal),
 }
 
 impl Interrupt {
     fn signal(&self) -> Signal {
         match self {
-            Self::Submitting(signal) | Self::Waiting(signal) | Self::Running(signal) => *signal,
+            Self::Submitting(signal)
+            | Self::Waiting(signal)
+            | Self::Running(signal)
+            | Self::Epilog(signal) => *signal,
         }
     }
 }
@@ -129,7 +135,7 @@ impl Run {
 }
 
 fn runs() -> Vec<Run> {
-    use Interrupt::{Running, Submitting, Waiting};
+    use Interrupt::{Epilog, Running, Submitting, Waiting};
     use JobState::*;
     let queued = || waiting("Resources");
     let running = || job(JobRunning, 0);
@@ -333,6 +339,17 @@ fn runs() -> Vec<Run> {
             .env(IN_A_JOB)
             .interrupt(Running(SIGHUP)),
         run(ATTACH, "SIGTERM while the command runs", [running()]).interrupt(Running(SIGTERM)),
+        run(SRUN, "SIGTERM while the epilog of a step runs", [running()])
+            .env(IN_A_JOB)
+            .hooks()
+            .interrupt(Epilog(SIGTERM)),
+        run(PTY, "SIGHUP while the epilog of a step runs", [running()])
+            .env(IN_A_JOB)
+            .hooks()
+            .interrupt(Epilog(SIGHUP)),
+        run(ATTACH, "SIGINT while the epilog runs", [running()])
+            .hooks()
+            .interrupt(Epilog(SIGINT)),
     ]
 }
 
@@ -405,16 +422,21 @@ async fn transcript(run: Run) -> String {
     command.env("SHELL", &shell).envs(run.env.iter().copied());
     let hook_log = dir.path().join("hooks");
     if run.hooks {
-        for (name, variable) in [("prolog", "SPUR_PROLOG"), ("epilog", "SPUR_EPILOG")] {
-            let note = format!("echo \"$ {name} job=$SPUR_JOB_ID\" >> {hook_log:?}");
-            command.env(variable, script(name, note));
+        let note = |name| format!("echo \"$ {name} job=$SPUR_JOB_ID\" >> {hook_log:?}");
+        let mut epilog = note("epilog");
+        if matches!(run.interrupt, Some(Interrupt::Epilog(_))) {
+            // Ten seconds, or until the directory of this run is gone.
+            epilog += "\nfor i in $(seq 100); do [ -e \"$0\" ] || exit; sleep 0.1; done";
         }
+        command.env("SPUR_PROLOG", script("prolog", note("prolog")));
+        command.env("SPUR_EPILOG", script("epilog", epilog));
     }
     let mut process = command.stderr(Stdio::piped()).spawn().expect("a process");
     if let Some(interrupt) = run.interrupt {
         let pid = Pid::from_raw(process.id().expect("a pid") as i32);
         let has_terminal = [PTY, ATTACH].contains(&run.argv);
-        while !reached(&interrupt, &capture, has_terminal.then_some(&sessions)) {
+        let sessions = has_terminal.then_some(&sessions);
+        while !reached(&interrupt, &capture, sessions, &hook_log) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if run.unheard {
@@ -457,7 +479,12 @@ async fn transcript(run: Run) -> String {
 }
 
 /// `sessions` is for a command that runs in a terminal of its own.
-fn reached(interrupt: &Interrupt, capture: &StepCapture, sessions: Option<&StreamCapture>) -> bool {
+fn reached(
+    interrupt: &Interrupt,
+    capture: &StepCapture,
+    sessions: Option<&StreamCapture>,
+    hook_log: &Path,
+) -> bool {
     match (interrupt, sessions) {
         (Interrupt::Submitting(_), _) => capture.submit_job_calls() > 0,
         (Interrupt::Waiting(_), _) => capture.get_job_calls() > 1,
@@ -465,6 +492,10 @@ fn reached(interrupt: &Interrupt, capture: &StepCapture, sessions: Option<&Strea
         // A shell shows itself by nothing but the keepalive that starts with it.
         (Interrupt::Running(_), None) => {
             capture.run_step_calls() > 0 || !capture.keepalive_peers().is_empty()
+        }
+        (Interrupt::Epilog(_), _) => {
+            let log = std::fs::read_to_string(hook_log);
+            log.is_ok_and(|log| log.contains("epilog"))
         }
     }
 }

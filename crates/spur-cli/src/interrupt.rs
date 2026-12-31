@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::future::{poll_fn, Future};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
 use anyhow::{Context, Result};
@@ -135,38 +135,55 @@ impl CancelsJob {
     }
 }
 
-/// The step that a signal has to give up, once there is one. Not every signal finds a step open.
-#[derive(Debug, Default)]
-pub(crate) struct OpenStep(Mutex<Option<u32>>);
+/// The step that a signal has to give up, while there is one.
+#[derive(Default)]
+pub(crate) struct OpenStep(Mutex<Option<Step>>);
+
+struct Step {
+    client: Controller,
+    user: String,
+    id: u32,
+}
 
 impl OpenStep {
-    pub(crate) fn set(&self, step_id: Option<u32>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = step_id;
+    pub(crate) fn open(&self, client: &Controller, user: &str, id: u32) {
+        let (client, user) = (client.clone(), user.to_owned());
+        *self.lock() = Some(Step { client, user, id });
     }
 
-    pub(crate) fn get(&self) -> Option<u32> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn close(&self) {
+        *self.lock() = None;
+    }
+
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.lock().as_ref().map(|step| step.id)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Step>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Runs a step of a job that goes on without it. A signal gives up the step and ends srun.
+/// Does all that srun still has to do for a step of a job that goes on without it, the epilog
+/// included. A signal gives up the step, if it is still open, and ends srun. What comes after this
+/// would ignore signals: their default action does not come back once they were caught.
 pub(crate) async fn or_give_up_step<T>(
-    mut client: Controller,
     controllers: &str,
     job_id: u32,
-    user: &str,
     open: &OpenStep,
-    step: impl Future<Output = Result<T>>,
+    work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let mut signals = Signals::all()?;
     let signal = tokio::select! {
-        result = step => return result,
+        result = work => return result,
         signal = signals.next() => signal,
     };
-    if let Some(step_id) = open.get() {
-        announce("srun", format_args!("step {job_id}.{step_id}"));
+    let step = open.lock().take();
+    if let Some(mut step) = step {
+        announce("srun", format_args!("step {job_id}.{}", step.id));
+        let (client, user) = (&mut step.client, &step.user);
         tokio::select! {
-            () = job_runtime::give_up_step(&mut client, controllers, job_id, step_id, user) => {}
+            () = job_runtime::give_up_step(client, controllers, job_id, step.id, user) => {}
             _ = signals.next() => {}
         }
     }
