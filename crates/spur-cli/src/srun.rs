@@ -871,7 +871,7 @@ fn oom_notice(job_id: u32, step_id: u32) -> String {
 // busy-share backoff instead of sleeping for real seconds.
 #[cfg(test)]
 thread_local! {
-    static TEST_BUSY_STEP_DELAY: std::cell::Cell<Option<std::time::Duration>> =
+    pub(crate) static TEST_BUSY_STEP_DELAY: std::cell::Cell<Option<std::time::Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -987,6 +987,8 @@ async fn dispatch_step(
                 if let Some(line) = wait.notice(std::time::Instant::now()) {
                     eprintln!("{line}");
                 }
+                // Capped, so that the last try is at the limit: it finds the room that came free
+                // since the one before.
                 tokio::time::sleep(limit.cap(busy_step_delay(&mut wait))).await;
             }
             Err(status) => {

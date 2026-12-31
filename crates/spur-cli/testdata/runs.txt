@@ -171,6 +171,11 @@ SPUR_JOB_ID=42 srun --immediate hostname | a step with hooks that finds no room 
     $ epilog job=42
     > CompleteJobStep step=4242 cancelled
     exit 1
+SPUR_JOB_ID=42 srun --controller=http://127.0.0.1:1 hostname | a step with hooks and no controller
+    Error: failed to connect to spurctld
+    $ prolog job=42
+    $ epilog job=42
+    exit 1
 srun --jobid=42 --overlap bash | a command in another user's job
     > InteractiveSession in the job's environment
     exit 0
@@ -206,6 +211,10 @@ SPUR_JOB_ID=42 srun --immediate hostname | a step that finds no room in time
     Error: step 42.4242 did not start within 1s (--immediate)
     > CompleteJobStep step=4242 cancelled
     exit 1
+SPUR_JOB_ID=42 srun --immediate hostname | a step that finds room at the last moment
+    srun: Job 42 step creation temporarily disabled, retrying (Requested nodes are busy)
+    srun: StepId=42.4242 started
+    exit 0
 salloc --interactive-step | a shell that exits with 3
     salloc: Pending job allocation 42...
     salloc: Nodes n[1-2] are ready for job 42

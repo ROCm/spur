@@ -35,8 +35,8 @@ struct Run {
     history: Vec<Answer>,
     /// The exit status of the shell that salloc starts, or of the step that srun runs.
     inner: i32,
-    /// The job never has room for the step.
-    busy: bool,
+    /// How often the job has no room for the step.
+    refusals: usize,
     /// The controller restarts before the job ends.
     restarts: bool,
     /// srun has a prolog and an epilog.
@@ -77,6 +77,8 @@ const SHELL_ON_NODE: &[&str] = &["salloc", "--interactive-step"];
 const SALLOC_SOON: &[&str] = &["salloc", "--immediate=60"];
 const SALLOC_NOW: &[&str] = &["salloc", "--immediate"];
 const SRUN_NOW: &[&str] = &["srun", "--immediate", "hostname"];
+/// Nobody listens there.
+const SRUN_LOST: &[&str] = &["srun", "--controller=http://127.0.0.1:1", "hostname"];
 const NOHUP_SRUN: &[&str] = &["nohup", "srun", "hostname"];
 const IN_A_JOB: &[(&str, &str)] = &[("SPUR_JOB_ID", "42")];
 const NO_SHELL: &[(&str, &str)] = &[("SHELL", "/nonexistent")];
@@ -90,7 +92,7 @@ fn run<const N: usize>(argv: &'static [&str], what: &'static str, history: [Answ
         what,
         history: history.into(),
         inner: 0,
-        busy: false,
+        refusals: 0,
         restarts: false,
         hooks: false,
         unheard: false,
@@ -103,8 +105,19 @@ impl Run {
         Self { inner, ..self }
     }
 
+    /// The job never has room for the step: more often than any run asks.
     fn busy(self) -> Self {
-        Self { busy: true, ..self }
+        Self {
+            refusals: 100,
+            ..self
+        }
+    }
+
+    fn busy_once(self) -> Self {
+        Self {
+            refusals: 1,
+            ..self
+        }
     }
 
     fn restarts(self) -> Self {
@@ -288,6 +301,9 @@ fn runs() -> Vec<Run> {
         .env(IN_A_JOB)
         .busy()
         .hooks(),
+        run(SRUN_LOST, "a step with hooks and no controller", [])
+            .env(IN_A_JOB)
+            .hooks(),
         run(ATTACH, "a command in another user's job", [of_bob()]),
         run(
             ATTACH,
@@ -307,6 +323,13 @@ fn runs() -> Vec<Run> {
         run(SRUN_NOW, "a step that finds no room in time", [running()])
             .env(IN_A_JOB)
             .busy(),
+        run(
+            SRUN_NOW,
+            "a step that finds room at the last moment",
+            [running()],
+        )
+        .env(IN_A_JOB)
+        .busy_once(),
         run(SHELL_ON_NODE, "a shell that exits with 3", [running()]).inner(3),
         run(PTY, "a command that exits with 7", [running()]).inner(7),
         run(PTY, "a step that exits with 7", [running()])
@@ -399,10 +422,7 @@ async fn transcript(run: Run) -> String {
         // Longer than one round of asking takes.
         capture.refuse_next_ends_of_job(5);
     }
-    if run.busy {
-        // More often than any run asks.
-        (0..100).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));
-    }
+    (0..run.refusals).for_each(|_| capture.push_run_step_busy("Requested nodes are busy"));
     let submitting = matches!(run.interrupt, Some(Interrupt::Submitting(_)));
     let submission = submitting.then(|| capture.hang_submit_job());
     let busy = matches!(run.interrupt, Some(Interrupt::Running(_)));
@@ -560,6 +580,8 @@ async fn child() {
     };
     let argv: Vec<String> = serde_json::from_str(&argv).expect("JSON");
     crate::job_runtime::TEST_POLL_INTERVAL.set(std::time::Duration::from_millis(10));
+    // Longer than any run waits, so a step is tried again only when its time is over.
+    crate::srun::TEST_BUSY_STEP_DELAY.set(Some(Duration::from_secs(60)));
     // As `main` does.
     // SAFETY: the default action runs no code of ours.
     let _ = unsafe { nix::sys::signal::signal(Signal::SIGPIPE, SigHandler::SigDfl) };
