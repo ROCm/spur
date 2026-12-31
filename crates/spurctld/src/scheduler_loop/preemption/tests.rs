@@ -711,6 +711,49 @@ fn a_node_held_by_the_legacy_cluster_is_never_freed_by_preemption() {
     assert_eq!(selected(&f, &request(1, 0)), None);
 }
 
+/// A trial runs on a copy of the job, which has to refuse the nodes that the job refuses.
+#[test]
+fn nothing_is_evicted_from_a_node_that_refuses_the_job() {
+    use spur_core::launch_contract::{BehaviorId, Column};
+
+    let evicted_on = |node: &Fixture, spec| selected(node, &Job::new(999, spec));
+    // An older agent, which cannot run a job's cluster.
+    let mut native = Fixture::new(4);
+    native.hold(7, 4, 0, &[], true);
+    let mut capable = Fixture::new(4);
+    capable.hold(7, 4, 0, &[], true);
+    capable.nodes[0].capabilities = vec![spur_core::node::CAP_K8S_JOB_CLUSTER.into()];
+    let mut virtual_node = Fixture::new(4);
+    virtual_node.hold(7, 4, 0, &[], true);
+    virtual_node.nodes[0].source = spur_core::node::NodeSource::Kubernetes {
+        namespace: "spur".into(),
+    };
+    for column in Column::all() {
+        assert_eq!(
+            evicted_on(&capable, column.reference_spec()),
+            Some(HashSet::from([7])),
+            "{column:?}"
+        );
+        for (node, refusal) in [
+            (&virtual_node, BehaviorId::NeedsNativeNodes),
+            (&native, BehaviorId::NeedsClusterCapableNodes),
+        ] {
+            let refused = refusal.expected(column).value;
+            assert_eq!(
+                evicted_on(node, column.reference_spec()),
+                (!refused).then(|| HashSet::from([7])),
+                "{refusal:?} for {column:?}"
+            );
+        }
+    }
+    let clients = JobSpec {
+        argv: vec!["true".into()],
+        origin: Some(spur_core::job::JobOrigin::Client),
+        ..Default::default()
+    };
+    assert_eq!(evicted_on(&virtual_node, clients), None);
+}
+
 #[test]
 fn free_capacity_causes_no_eviction() {
     let mut f = Fixture::new(4);

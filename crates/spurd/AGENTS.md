@@ -245,7 +245,8 @@ spurd-local constraints.
   yet). A cluster's memory is always bounded and capped at the node's usable memory, whatever
   `[cgroup]` says for ordinary jobs. Details: `docs/knowledge/execution/containers-k0s.md`.
 - Only a root agent advertises `CAP_K8S_JOB_CLUSTER` (`advertises_k8s_job_cluster` in `reporter.rs`):
-  k0s needs root, so a non-root node gets the same controller back-off as an agent that predates it.
+  k0s needs root, so the scheduler keeps cluster jobs off a non-root node as it does off an agent
+  that predates it.
 
 ## Testing
 

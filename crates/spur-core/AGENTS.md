@@ -32,11 +32,12 @@ Shared types for every other crate. General WAL schema rules are in root
 - `Job::script_placement()` falls back to the `auto` text scan when `resolved_placement` is unset (a run dispatched before placements were recorded), matching what agents without the `script-placement` capability do. `Job::clear_placement` clears it with the rest of the placement.
 - `K8sJobClusterSet` / `K8sJobClusterRemove` / `JobFailIfRunning` are appended `WalOperation` variants and `NodeK0sAssign.cluster_job` is `#[serde(default)]`: entries and snapshots written before them replay with no job clusters and `Node.k0s_cluster_job == None`. `k0s_ops_without_a_cluster_job_field_apply` and `snapshot_without_job_clusters_restores_empty` (`spurctld`) pin the old JSON.
 - `JobSpec.k8s` (`K8sJobSpec`) marks a job as a Kubernetes cluster. `K8sJobSpec::validate(num_nodes)` is the one rule set (DNS-label name, control planes 1/3/5, not above the node count); callers must invoke it at submit, the type does not enforce it on deserialize. `K8sJobSpec.submit_grant_unverifiable` is `#[serde(default)]`, has no wire field, and is set only by the controller's submit handler.
+- `JobSpec.origin` is `None` when the submitter did not say, or when the controller that stored the job predates the field. Never read that as a client's job: an operator that is not upgraded yet sends no origin, and its SpurJobs would lose the nodes they run on.
 
 ## Wire form (`job_wire.rs`)
 
 - `JobSpec::from_wire` and `to_wire` are the only conversions between the core and the proto spec. A new field needs both: the round-trip fixture is a full literal, so it does not compile without the field, and `the_round_trip_fixture_sets_every_field_the_wire_carries` fails if it is left at its default. Write a new flag into `each_flag_is_sent_and_read_as_itself` too: the fixture sets every flag, so it cannot tell two apart.
-- An agent launches `to_agent_wire`, not `to_wire`. When a field means something else on a node (the allocated nodelist, this node's GPUs, the resolved `cpus_per_task`) or must not reach it (`k8s`), override it there. A federation peer gets `to_peer_wire`: it treats the job as a new submission, and refuses `cpus_per_task` beside `cpus_per_gpu`, which every job sized per GPU is stored with. Other values this controller filled in, such as the partition and the time limit, still reach a peer as if the user had set them.
+- An agent launches `to_agent_wire`, not `to_wire`. When a field means something else on a node (the allocated nodelist, this node's GPUs, the resolved `cpus_per_task`) or must not reach it (`k8s`), override it there. A federation peer gets `to_peer_wire`: it treats the job as a new submission, refuses `cpus_per_task` beside `cpus_per_gpu`, which every job sized per GPU is stored with, and has no SpurJob for it, so the job goes out as a client's. Other values this controller filled in, such as the partition and the time limit, still reach a peer as if the user had set them.
 - `to_wire` keeps `license:` entries in `gres`, in the order given, and leaves `licenses` empty. Only clients fill `licenses`, and `from_wire` appends those to `gres`.
 - The wire has no "not given" for a plain scalar, so its default stands for one. `cpus_per_task` 0 decodes as 1 with `cpus_per_task_unset`; `submit_job` clears that flag once `def_cpu_per_gpu` has been applied, so no stored spec has it.
 
@@ -44,6 +45,7 @@ Shared types for every other crate. General WAL schema rules are in root
 
 - `LaunchFlags` reads a `LaunchKind` from both the core and the proto `JobSpec`, because the controller holds the stored spec while an agent sees only the spec it was dispatched. Both `From` impls must read every flag that changes how a job launches, so equivalent specs get the same kind; `a_proto_spec_classifies_like_the_spec_it_is_stored_as` checks this for every combination of the flags they read. A dispatched spec is not always equivalent to the stored one: srun's fallback dispatch clears `srun_job`, so the spec it sends classifies as `Batch`.
 - A new decision by kind or cluster request (a `LaunchKind` method, or one on `Job` or `JobSpec`) gets a row in `launch_contract.rs`; `decisions_made_in_spur_core_agree_with_the_contract` checks the ones spur-core makes itself. The cross-crate rule is in `docs/knowledge/execution/job-execution.md` ("Launch kind").
+- `node_eligibility.rs` says which nodes cannot run a job. Who relies on it, and what it leaves out, is in [scheduling.md](../../docs/knowledge/scheduler/scheduling.md#node-matching).
 - `SubmitJob` rejects a spec with contradictory launch flags (`LaunchFlags::contradiction()`). It applies to submitted specs only, since srun's fallback dispatch sends `pty` without `srun_job`. A controller without the check (an older release, including an older leader mid-upgrade) can still store such specs, so `kind()` must keep classifying every combination; it lets srun win over salloc for a spec with both, as dispatch and completion have always treated one. Every decision then follows that kind, with no special case for such a spec; spurctld tests pin its answers.
 
 ## Node state pitfalls
@@ -96,7 +98,7 @@ Shared types for every other crate. General WAL schema rules are in root
 
 ## Security
 
-- `bind_job_spec()` overwrites spec `user`/`uid`/`gid` from the verified identity; never trust client-sent values.
+- `bind_job_spec()` overwrites spec `user`/`uid`/`gid` and `origin` from the verified identity; never trust client-sent values.
 - Exceeding a QOS submit-count limit in `check_qos_submit_limits()` denies at submit regardless of `DenyOnLimit`, because admitting the job would itself increment the counted quantity.
 - Hook scripts (`run_hook()`) must be absolute paths and are ownership/permission-checked via fstat on the open handle, closing the check-then-exec race.
 - The job_submit hook may only modify whitelisted fields (`SUBMIT_HOOK_WHITELIST`). Identity and resource-count fields are absent by construction so a hook cannot forge them.

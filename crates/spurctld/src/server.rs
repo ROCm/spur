@@ -11,7 +11,7 @@ use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, warn};
 
-use spur_core::job::NodeCompleteError;
+use spur_core::job::{JobOrigin, NodeCompleteError};
 use spur_core::job_validate;
 use spur_core::k8s_job::K8sJobSpec;
 use spur_core::mpi::MPI_PMIX;
@@ -1433,8 +1433,8 @@ impl ControllerService {
 
     /// Bind a submitted spec to the authenticated caller.
     ///
-    /// Overwrites `user`/`uid`/`gid` from the verified identity rather than trusting what the client
-    /// sent. JWT identities re-resolve uid/gid through NSS on this host (the token's uid is
+    /// Overwrites `user`/`uid`/`gid` and `origin` from the verified identity rather than trusting what
+    /// the client sent. JWT identities re-resolve uid/gid through NSS on this host (the token's uid is
     /// untrusted and it carries no gid). Native identities already carry mint-host uid/gid and
     /// must not be looked up again. Unauthenticated callers are left as-is so `permissive` keeps
     /// working; `required` never reaches here without an identity because the auth layer rejects first.
@@ -1448,6 +1448,13 @@ impl ControllerService {
                     claimed = %spec.user,
                     authenticated = %id.user,
                     "job spec claimed a different user than the credential; using the authenticated one"
+                );
+            }
+            if spec.origin == Some(JobOrigin::K8sOperator) {
+                warn!(
+                    authenticated = %id.user,
+                    "job spec claimed to come from the Kubernetes operator, which presents no \
+                     credential; recording a client's job"
                 );
             }
         }
@@ -9178,6 +9185,33 @@ mod tests {
             trusted_unix: true,
         });
         request
+    }
+
+    /// The operator presents no credential, so a caller with one is not the operator.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_verified_caller_cannot_submit_as_the_kubernetes_operator() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = test_service(&dir).await;
+        let claim = spur_proto::proto::JobSpec {
+            name: "claims-the-operator".into(),
+            user: "testuser".into(),
+            num_nodes: 1,
+            num_tasks: 1,
+            argv: vec!["true".into()],
+            origin: spur_proto::proto::JobOrigin::K8sOperator.into(),
+            ..Default::default()
+        };
+        let unverified = Request::new(SubmitJobRequest {
+            spec: Some(claim.clone()),
+        });
+        for (request, recorded) in [
+            (unverified, JobOrigin::K8sOperator),
+            (identity_request("alice", claim), JobOrigin::Client),
+        ] {
+            let response = service.submit_job(request).await.unwrap().into_inner();
+            let job = service.cluster.get_job(response.job_id).unwrap();
+            assert_eq!(job.spec.origin, Some(recorded));
+        }
     }
 
     fn k8s_submit_spec(name: &str) -> spur_proto::proto::JobSpec {

@@ -563,24 +563,19 @@ Cluster job prerequisites
   running one is neither released nor torn down there.
 - Upgrade every controller before the first cluster job is submitted. An older
   controller cannot read the log entries a cluster job writes.
-- Every node of a cluster job must run a ``spurd`` that supports cluster jobs.
-  If a node's agent does not, the job stays pending for as long as that holds,
-  with this reason:
+- A cluster job runs only on nodes whose ``spurd`` supports cluster jobs and
+  runs as root: k0s needs root, and the kubeconfig is installed owned by the
+  job's user. The scheduler keeps the job off every other node. While there are
+  too few such nodes, or while the job needs one from its ``--nodelist`` that is
+  not such a node, it stays pending with this reason:
 
   .. code-block:: text
 
-     JobLaunchFailure (the spurd on <nodes> does not support Kubernetes cluster jobs: it must be a version that supports them and run as root)
+     Kubernetes cluster jobs need nodes whose spurd supports them and runs as root (capability k8s-job-cluster)
 
-  It is never held and starts by itself once the agents are fixed. Upgrade
-  those agents.
-- ``spurd`` must run as root on the job's nodes: k0s needs root, and the
-  kubeconfig is installed owned by the job's user. A ``spurd`` that is not
-  root does not advertise cluster job support, so the job stays pending with
-  the same reason naming the node, rather than failing when the provisioning
-  timeout passes. Run that agent as root, or keep the job off the node.
-- The scheduler does not avoid nodes whose agent cannot run cluster jobs. In a
-  pool that mixes them with good nodes, tell users to exclude those nodes
-  (``--exclude`` or ``-w``).
+  ``scontrol show node`` lists ``k8s-job-cluster`` under ``Capabilities=`` for a
+  node that can run one. The job is never held, and starts by itself once enough
+  agents are upgraded and run as root.
 - ``spurd``'s state directory (``--state-dir``, falling back to ``[controller]
   state_dir``, default ``/var/spool/spur``) on a node that hosts cluster jobs
   must survive reboots, so not a tmpfs: the record of which job a node's k0s

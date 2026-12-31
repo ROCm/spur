@@ -9,6 +9,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::job::JobOrigin;
+
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error("invalid token: {0}")]
@@ -29,8 +31,8 @@ pub enum AuthError {
 
 /// Bind a submitted spec to the authenticated caller.
 ///
-/// Overwrites `user`/`uid`/`gid` from the verified identity rather than trusting
-/// what the client sent. JWT identities re-resolve uid/gid through NSS on this
+/// Overwrites `user`/`uid`/`gid` and `origin` from the verified identity rather than
+/// trusting what the client sent. JWT identities re-resolve uid/gid through NSS on this
 /// host (the token's uid is untrusted and it carries no gid). Native identities
 /// already carry mint-host uid/gid and must not be looked up again.
 /// Unauthenticated callers are left as-is.
@@ -49,6 +51,9 @@ pub fn bind_job_spec(
     spec.user = id.user.clone();
     spec.uid = uid;
     spec.gid = gid;
+    // No credential identifies the operator yet. One that does has to map to `K8sOperator` here,
+    // or the operator's jobs are kept off its own nodes.
+    spec.origin = Some(JobOrigin::Client);
     Ok(())
 }
 
@@ -690,6 +695,32 @@ mod tests {
         assert_eq!(spec.user, "ghost");
         assert_eq!(spec.uid, 4242);
         assert_eq!(spec.gid, 4243);
+    }
+
+    /// An operator that predates the field claims nothing. Calling its jobs a client's would keep
+    /// them off the operator's own nodes, even after it is upgraded.
+    #[test]
+    fn only_an_unverified_caller_says_who_its_job_comes_from() {
+        let recorded = |claim, identity: Option<&Identity>| {
+            let mut spec = crate::job::JobSpec {
+                origin: claim,
+                ..Default::default()
+            };
+            bind_job_spec(&mut spec, identity).unwrap();
+            spec.origin
+        };
+        let verified = Identity {
+            user: "alice".into(),
+            uid: 4242,
+            gid: 4243,
+            is_admin: true,
+            trusted_unix: true,
+        };
+        for claim in [None, Some(JobOrigin::Client), Some(JobOrigin::K8sOperator)] {
+            assert_eq!(recorded(claim, None), claim);
+            let client = Some(JobOrigin::Client);
+            assert_eq!(recorded(claim, Some(&verified)), client, "{claim:?}");
+        }
     }
 
     /// Both env cases live in one test: `$SPUR_AUTH_PLUGIN` / `$SPUR_CLUSTER_NAME`

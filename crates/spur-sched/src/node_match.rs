@@ -12,6 +12,7 @@ use tracing::warn;
 
 use spur_core::job::Job;
 use spur_core::node::Node;
+use spur_core::node_eligibility::NodeRefusal;
 use spur_core::reservation::Reservation;
 use spur_core::script_placement::ScriptPlacement;
 
@@ -170,25 +171,51 @@ impl<'a> NodePlacement<'a> {
             .all(|f| node.features.iter().any(|nf| nf == f))
     }
 
-    /// Load-independent placement identity (nodelist/exclude, partition, features, reservation,
-    /// native nodes for a batch job), ignoring node state and free capacity.
+    /// Load-independent placement identity: [`could_use`](Self::could_use) and reservations,
+    /// ignoring node state and free capacity.
     pub fn eligible(&self, node: &Node, reservations: &[Reservation], now: DateTime<Utc>) -> bool {
-        self.eligible_on_any_agent(node, reservations, now)
-            && !(node.is_kubernetes() && self.job.spec.needs_native_nodes())
+        self.could_use(node) && self.reservation_ok(node, reservations, now)
     }
 
-    /// [`eligible`](Self::eligible) without the native-node requirement, so the
-    /// pending-reason classifier can ask "would K8s virtual nodes have fit?".
-    pub fn eligible_on_any_agent(
+    /// True if the job asks for this node and the node can run such a job.
+    pub fn could_use(&self, node: &Node) -> bool {
+        self.asks_for(node) && self.job.spec.node_refusal(node).is_none()
+    }
+
+    fn asks_for(&self, node: &Node) -> bool {
+        self.allows_name(&node.name) && self.in_partition(node) && self.has_features(node)
+    }
+
+    /// Why the job is refused by `nodes` it would otherwise be [`eligible`](Self::eligible) on,
+    /// for the pending reason of a job that has too few others.
+    pub fn refusal_among<'n>(
         &self,
-        node: &Node,
+        nodes: impl IntoIterator<Item = &'n Node>,
         reservations: &[Reservation],
         now: DateTime<Utc>,
-    ) -> bool {
-        self.allows_name(&node.name)
-            && self.in_partition(node)
-            && self.has_features(node)
-            && self.reservation_ok(node, reservations, now)
+    ) -> Option<NodeRefusal> {
+        nodes
+            .into_iter()
+            .filter(|node| self.asks_for(node) && self.reservation_ok(node, reservations, now))
+            .find_map(|node| self.job.spec.node_refusal(node))
+    }
+
+    /// [`refusal_among`](Self::refusal_among) the big enough nodes that an additive `--nodelist` names.
+    /// Such a job cannot start: placing it on other nodes would silently drop the one it asked for.
+    pub fn listed_node_refusal<'n>(
+        &self,
+        nodes: impl IntoIterator<Item = &'n Node>,
+        reservations: &[Reservation],
+        now: DateTime<Utc>,
+        required: &spur_core::resource::ResourceRequest,
+    ) -> Option<NodeRefusal> {
+        if !self.nodelist_is_additive() {
+            return None;
+        }
+        let listed = nodes
+            .into_iter()
+            .filter(|node| self.is_listed(&node.name) && node.can_ever_satisfy(required));
+        self.refusal_among(listed, reservations, now)
     }
 
     /// [`eligible`](Self::eligible) plus runtime state (schedulable,
@@ -308,7 +335,7 @@ pub fn expand_hostlist_or_split(pattern: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use chrono::Duration;
-    use spur_core::job::JobSpec;
+    use spur_core::job::{JobOrigin, JobSpec};
     use spur_core::node::{NodeSource, NodeState, CAP_SCRIPT_PLACEMENT};
     use spur_core::resource::ResourceSet;
 
@@ -684,41 +711,114 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_batch_job_is_not_eligible_for_k8s_nodes() {
-        let mut k8s = node("k1");
-        k8s.source = NodeSource::Kubernetes {
+    fn virtual_node(name: &str) -> Node {
+        let mut n = node(name);
+        n.source = NodeSource::Kubernetes {
             namespace: "spur".into(),
         };
-        let now = Utc::now();
+        n
+    }
 
-        let batch = job_with(JobSpec {
-            script: Some("#!/bin/bash\n./train\n".into()),
-            ..base_spec()
-        });
-        let p = NodePlacement::new(&batch);
-        assert!(!p.eligible(&k8s, &[], now));
-        assert!(p.eligible_on_any_agent(&k8s, &[], now));
+    fn salloc(spec: JobSpec) -> Job {
+        job_with(JobSpec {
+            interactive: true,
+            ..spec
+        })
+    }
+
+    #[test]
+    fn a_job_is_not_eligible_on_a_node_that_refuses_it() {
+        let now = Utc::now();
+        let refused = salloc(base_spec());
+        let p = NodePlacement::new(&refused);
+        assert!(!p.could_use(&virtual_node("k1")));
+        assert!(!p.eligible(&virtual_node("k1"), &[], now));
         assert!(p.eligible(&node("n1"), &[], now));
 
         let spurjob = job_with(JobSpec {
             argv: vec!["./train".into()],
+            origin: Some(JobOrigin::K8sOperator),
             ..base_spec()
         });
-        assert!(
-            NodePlacement::new(&spurjob).eligible(&k8s, &[], now),
-            "a SpurJob carries no script, so the operator can launch it"
+        assert!(NodePlacement::new(&spurjob).eligible(&virtual_node("k1"), &[], now));
+    }
+
+    #[test]
+    fn only_a_node_the_job_would_otherwise_get_explains_why_it_waits() {
+        let now = Utc::now();
+        let refused = salloc(JobSpec {
+            exclude: Some("k2".into()),
+            ..base_spec()
+        });
+        let mut elsewhere = virtual_node("k3");
+        elsewhere.partitions = vec!["other".into()];
+        let fence = |node: &str| Reservation {
+            name: "maint".into(),
+            start_time: now - Duration::hours(1),
+            end_time: now + Duration::hours(1),
+            nodes: vec![node.into()],
+            accounts: Vec::new(),
+            users: Vec::new(),
+            flags: Default::default(),
+            owner: String::new(),
+            partition: None,
+        };
+        let among =
+            |nodes: &[Node]| NodePlacement::new(&refused).refusal_among(nodes, &[fence("k4")], now);
+
+        let others = [
+            node("n1"),
+            virtual_node("k2"),
+            elsewhere,
+            virtual_node("k4"),
+        ];
+        assert_eq!(among(&others), None);
+        assert_eq!(
+            among(&[node("n1"), virtual_node("k1")]),
+            Some(NodeRefusal::VirtualNodeRunsOnlySpurJobs)
         );
+    }
+
+    #[test]
+    fn a_job_cannot_do_without_a_node_that_an_additive_list_names() {
+        let mut elsewhere = virtual_node("k2");
+        elsewhere.partitions = vec!["other".into()];
+        let mut too_small = virtual_node("k3");
+        too_small.total_resources.cpus = 1;
+        let nodes = [
+            virtual_node("k1"),
+            elsewhere,
+            too_small,
+            node("n1"),
+            node("n2"),
+        ];
+        let refusal = |nodelist: &str, num_nodes| {
+            let job = salloc(JobSpec {
+                nodelist: Some(nodelist.into()),
+                num_nodes,
+                num_tasks: num_nodes,
+                cpus_per_task: 4,
+                ..base_spec()
+            });
+            let required = crate::backfill::job_resource_request(&job);
+            NodePlacement::new(&job).listed_node_refusal(&nodes, &[], Utc::now(), &required)
+        };
+        assert_eq!(
+            refusal("k1", 2),
+            Some(NodeRefusal::VirtualNodeRunsOnlySpurJobs)
+        );
+        assert_eq!(refusal("n1", 2), None);
+        assert_eq!(refusal("k1,n1", 1), None, "a pool can do without k1");
+        for left_out_anyway in ["k2", "k3"] {
+            assert_eq!(refusal(left_out_anyway, 2), None, "{left_out_anyway}");
+        }
     }
 
     #[test]
     fn the_scheduler_meets_the_launch_contract() {
         use spur_core::launch_contract::{BehaviorId, Column, Layer};
 
-        let mut k8s = node("k1");
-        k8s.source = NodeSource::Kubernetes {
-            namespace: "spur".into(),
-        };
+        let k8s = virtual_node("k1");
         let now = Utc::now();
         for column in Column::all() {
             let job = job_with(column.reference_spec());
@@ -726,6 +826,9 @@ mod tests {
                 let observed = match behavior {
                     BehaviorId::NeedsNativeNodes => {
                         Some(!NodePlacement::new(&job).eligible(&k8s, &[], now))
+                    }
+                    BehaviorId::NeedsClusterCapableNodes => {
+                        Some(!NodePlacement::new(&job).eligible(&node("n1"), &[], now))
                     }
                     BehaviorId::ClientAttached
                     | BehaviorId::RequeueAllowed

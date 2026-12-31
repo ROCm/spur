@@ -13,6 +13,43 @@ and the Ansible playbooks that upgrade a running cluster with or without an outa
    binaries on disk — it does **not** restart the daemons. The drain-aware, jobs-preserving
    cluster path is the Ansible ``rolling_upgrade.yml`` playbook (see below).
 
+Jobs on Kubernetes operator nodes
+---------------------------------
+
+Nodes managed by the Kubernetes operator launch only SpurJobs. The scheduler
+already kept batch jobs off them (:ref:`upgrading-k8s-batch-jobs`) and now does
+the same for ``salloc`` and ``srun``. Such a job was placed there and refused at
+launch until it was held with ``JobHoldMaxRequeue``. It now runs on native nodes,
+or waits with a reason that says so when there are too few. A ``--nodelist`` that
+leaves it too few native nodes is refused at submit. A job that is held already
+stays held until you release it.
+
+The same goes for a gRPC client that submits a command without a script. If it
+sends no credential, it has to set ``JobSpec.origin`` to ``JOB_ORIGIN_CLIENT``:
+the controller cannot tell its job from a SpurJob otherwise.
+
+SpurJobs still run there, also those that were waiting during the upgrade and
+those of an operator that is not upgraded yet.
+
+``[health]`` checks no longer go to these nodes. They never ran there, but each
+such node took a place under ``max_unavailable``, and one that stayed busy for
+``max_wait_secs`` was drained. A node drained for that reason goes back in
+service. A check that is still waiting there no longer takes a place; remove it
+from the queue with ``scancel`` (its name is ``_spur-health.<number>.<node>``). A
+percentage in ``max_unavailable`` now counts native nodes only.
+
+Nodes of a Kubernetes cluster job
+---------------------------------
+
+The scheduler now places a cluster job (``sbatch --k8s``) only on nodes whose
+``spurd`` supports cluster jobs and runs as root. It used to pick any node, and a
+job that got another one went back to the queue, often for the same node. Users no
+longer have to exclude the other nodes.
+
+The reason of a job that waits because of this has changed. It used to name the
+nodes at fault. It now says what a node needs, and ``scontrol show node`` lists
+``k8s-job-cluster`` under ``Capabilities=`` for the nodes that have it.
+
 Time limits of sbatch
 ---------------------
 

@@ -16089,6 +16089,7 @@ mod tests {
                             == spur_core::step::STEP_EXTERN,
                     ),
                     BehaviorId::NeedsNativeNodes
+                    | BehaviorId::NeedsClusterCapableNodes
                     | BehaviorId::ClientAttached
                     | BehaviorId::RequeueAllowed
                     | BehaviorId::CancelledOnPrologFailure

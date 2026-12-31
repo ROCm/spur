@@ -663,6 +663,16 @@ pub fn partition_tres_limit_desc(
     Some(desc)
 }
 
+/// Who submitted a job. Only the Kubernetes operator's virtual nodes care: they launch no jobs but
+/// the operator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobOrigin {
+    /// Anyone but the operator, the controller's own health checks included.
+    Client,
+    /// The Kubernetes operator, for a SpurJob.
+    K8sOperator,
+}
+
 /// Slurm `--switches=count[@time]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchRequest {
@@ -890,6 +900,11 @@ pub struct JobSpec {
     /// Present when the job is a Kubernetes cluster rather than a batch script.
     #[serde(default)]
     pub k8s: Option<crate::k8s_job::K8sJobSpec>,
+
+    /// Who submitted the job. `None` if the submitter did not say, or if the controller that stored
+    /// the job predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<JobOrigin>,
 }
 
 impl Default for JobSpec {
@@ -975,6 +990,7 @@ impl Default for JobSpec {
             client_keepalive: false,
             script_placement: None,
             k8s: None,
+            origin: None,
         }
     }
 }
@@ -1027,10 +1043,6 @@ impl JobSpec {
             .map(|(tasks, gpus)| u64::from(self.cpus_on_node(tasks, gpus)))
             .sum();
         by_task.max(by_gpu).max(by_node)
-    }
-
-    pub fn needs_native_nodes(&self) -> bool {
-        self.launch_kind().needs_native_nodes()
     }
 
     /// Whether this job's nodes must honor its placement rather than read it off
@@ -2720,23 +2732,6 @@ mod tests {
             ..runner_spec(2, Some(BatchHost))
         };
         assert!(!srun.needs_placement_aware_agents(Auto));
-    }
-
-    #[test]
-    fn every_batch_job_needs_native_nodes() {
-        use crate::script_placement::ScriptPlacement::AllNodes;
-
-        assert!(runner_spec(1, None).needs_native_nodes());
-        assert!(runner_spec(2, Some(AllNodes)).needs_native_nodes());
-        let spurjob = JobSpec {
-            script: None,
-            argv: vec!["./train".into()],
-            ..runner_spec(2, None)
-        };
-        assert!(
-            !spurjob.needs_native_nodes(),
-            "a SpurJob carries no script, so the operator can launch it"
-        );
     }
 
     #[test]

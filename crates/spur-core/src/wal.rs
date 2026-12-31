@@ -945,6 +945,18 @@ mod job_state_change_wal_tests {
     }
 
     #[test]
+    fn a_job_origin_has_a_frozen_wire_name() {
+        use crate::job::JobOrigin;
+        for (origin, name) in [
+            (JobOrigin::Client, "\"Client\""),
+            (JobOrigin::K8sOperator, "\"K8sOperator\""),
+        ] {
+            assert_eq!(serde_json::to_string(&origin).unwrap(), name);
+            assert_eq!(serde_json::from_str::<JobOrigin>(name).unwrap(), origin);
+        }
+    }
+
+    #[test]
     fn job_exclude_update_has_a_frozen_wire_form() {
         let op = WalOperation::JobExcludeUpdate {
             job_id: 7,
@@ -1395,6 +1407,7 @@ mod tests {
                 assert!(!spec.srun_job);
                 assert!(spec.gpus.is_none());
                 assert_eq!(spec.memory_per_gpu_mb, None);
+                assert_eq!(spec.origin, None);
             }
             _ => panic!("wrong variant"),
         }

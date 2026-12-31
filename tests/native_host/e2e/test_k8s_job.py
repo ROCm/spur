@@ -697,23 +697,22 @@ class TestProvisioningFailure:
 
 @pytest.mark.k0s
 class TestRegularUserAgent:
-    def test_cluster_job_on_a_non_root_agent_stays_pending_and_names_the_node(self, k8s_job_user_cluster):
-        """k0s needs root, so a non-root spurd refuses the job at start: it stays pending with a
-        reason that names the node, and it can be cancelled."""
+    def test_cluster_job_that_fits_only_on_a_non_root_agent_stays_pending(self, k8s_job_user_cluster):
+        """k0s needs root, so the scheduler keeps the job off a node whose spurd is not root: it
+        stays pending with a reason that says what a node needs, and it can be cancelled."""
         c = k8s_job_user_cluster
         node = c.node_names[0]
         if c.nodes[0].user == "root":
-            pytest.skip("SSH login is root; there is no non-root agent to refuse the job")
+            pytest.skip("SSH login is root; there is no non-root agent to keep the job off")
         job = _submit(c, "no-root", nodelist=[node])
 
-        def refused():
+        def waits_for_a_capable_node():
             show = c.k8s_job_show(job)
-            return show if "does not support Kubernetes cluster jobs" in show["Reason"] else None
+            return show if "capability k8s-job-cluster" in show["Reason"] else None
 
-        show = wait_until(refused, timeout_s=90, interval_s=3, tolerate=(Exception,),
-                          desc=f"job {job} is refused because the agent on {node} is not root")
-        assert show["JobState"] == "PENDING", f"expected the refused job to stay PENDING:\n{show['raw']}"
-        assert node in show["Reason"], f"expected the reason to name {node}, got {show['Reason']!r}"
+        show = wait_until(waits_for_a_capable_node, timeout_s=90, interval_s=3, tolerate=(Exception,),
+                          desc=f"job {job} waits because the agent on {node} is not root")
+        assert show["JobState"] == "PENDING", f"expected the job to stay PENDING:\n{show['raw']}"
         assert not _script_runs(c, "no-root"), "expected the held script never to run"
         _assert_nodes_clean(c, [0], job)
 

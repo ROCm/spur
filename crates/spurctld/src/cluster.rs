@@ -26,12 +26,14 @@ use spur_core::config::{EnforcePartLimits, HealthCheck, NodeInventory, SlurmConf
 use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
-    effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobSpec, JobState,
-    NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
+    effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobOrigin, JobSpec,
+    JobState, NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome,
+    DEFAULT_PRIORITY,
 };
 use spur_core::job_validate::{self, SpecError};
 use spur_core::k0s::{K0sClusterState, K8sJobCluster};
 use spur_core::node::{Node, NodeEvent, NodeSource, NodeState};
+use spur_core::node_eligibility::NodeRefusal;
 use spur_core::partition::{requested_partition_names, Partition, PreemptMode};
 use spur_core::partition_limits::{
     candidate_requests, PartitionLimitsUpdate, PartitionResourceLimits,
@@ -1895,10 +1897,10 @@ impl ClusterManager {
             |name| self.nodes.read().get(name).map(|node| node.source.clone()),
         )
         .map_err(SubmitError::invalid)?;
-        crate::script_placement::validate_batch_nodelist(&spec, |name| {
+        crate::script_placement::validate_native_nodelist(&spec, |name| {
             self.nodes.read().get(name).map(|node| node.source.clone())
         })
-        .map_err(SubmitError::invalid)?;
+        .map_err(|refusal| SubmitError::invalid(refusal.to_string()))?;
 
         // Bound the spec before the hook forks/parses it; the hook only edits
         // bounded whitelist fields, so this still measures what gets persisted.
@@ -4249,8 +4251,15 @@ impl ClusterManager {
         // node (e.g. a fast GPU probe + a slow fabric probe) are not counted
         // twice: the node is already exclusively occupied by the first check, so
         // a second check for it doesn't widen the blast radius.
-        let cap = config.health.concurrency_cap(nodes.len());
+        let native: HashSet<&str> = nodes
+            .iter()
+            .filter(|n| !n.is_kubernetes())
+            .map(|n| n.name.as_str())
+            .collect();
+        let cap = config.health.concurrency_cap(native.len());
         let mut active_nodes: HashSet<String> = self.health_active_node_names();
+        // A check that an older controller sent to a virtual node can wait there for good.
+        active_nodes.retain(|name| native.contains(name.as_str()));
 
         for (idx, check) in config.health.checks.iter().enumerate() {
             // Multi-node checks are rejected at config load (topology-aware
@@ -4269,8 +4278,9 @@ impl ClusterManager {
                 // A node we drained to make room for a starved check: resume it
                 // the moment it empties so the pending check dispatches. Driven
                 // off the durable drain reason, so it holds across a failover.
+                // A virtual node need not empty first: no check lands there.
                 if force_draining {
-                    if !self.node_has_running_jobs(&node.name) {
+                    if node.is_kubernetes() || !self.node_has_running_jobs(&node.name) {
                         if let Err(e) =
                             self.update_node_state(&node.name, NodeState::Idle, None, None)
                         {
@@ -4367,9 +4377,11 @@ impl ClusterManager {
     /// one already drained (by an operator or a failed check), is off-limits —
     /// a failed check's drain is sticky until an operator resumes the node. So
     /// is a not-responding one: its check could not be placed, and a pending one
-    /// would only age into a force-drain of a node the leader cannot hear.
+    /// would only age into a force-drain of a node the leader cannot hear. A
+    /// Kubernetes virtual node could never run its check: no SpurJob is behind it.
     fn node_off_limits_for_health(&self, node: &Node) -> bool {
-        node.not_responding
+        node.is_kubernetes()
+            || node.not_responding
             || !matches!(
                 node.state,
                 NodeState::Idle | NodeState::Allocated | NodeState::Mixed
@@ -4405,6 +4417,7 @@ impl ClusterManager {
                     .timeout_secs
                     .clamp(1, MAX_TIME_LIMIT.num_seconds() as u64) as i64,
             )),
+            origin: Some(JobOrigin::Client),
             ..Default::default()
         };
         // Trusted internal submit: bypass the user-facing validation pipeline
@@ -7283,8 +7296,14 @@ impl ClusterManager {
                 let Some(reason) = resource_impossible_reason(job, &nodes, &reservations) else {
                     return GateOutcome::Keep;
                 };
-                match general_pool_shortfall(job, &nodes, &reservations) {
-                    Some(desc) => GateOutcome::BlockDescribed(reason, desc),
+                if let Some(desc) = general_pool_shortfall(job, &nodes, &reservations) {
+                    return GateOutcome::BlockDescribed(reason, desc);
+                }
+                match big_enough_node_refusal(job, &nodes, &reservations) {
+                    Some(refusal) => GateOutcome::BlockDescribed(
+                        PendingReason::BadConstraints,
+                        refusal.to_string(),
+                    ),
                     None => GateOutcome::Block(reason),
                 }
             });
@@ -9173,6 +9192,16 @@ impl ClusterManager {
                 .collect();
 
             let required = spur_sched::backfill::job_resource_request(job);
+            if let Some(refusal) = placement.listed_node_refusal(
+                cluster_state.nodes,
+                cluster_state.reservations,
+                now,
+                &required,
+            ) {
+                job_entry
+                    .set_pending_reason_desc(PendingReason::BadConstraints, refusal.to_string());
+                continue;
+            }
             if placement.additive_listed_node_unavailable(
                 eligible.iter().copied(),
                 cluster_state.reservations,
@@ -9190,15 +9219,20 @@ impl ClusterManager {
                     .iter()
                     .filter(|n| placement.in_partition(n))
                     .count();
-                let k8s_would_fit = job.spec.needs_native_nodes()
-                    && cluster_state.nodes.iter().any(|n| {
-                        n.is_kubernetes()
-                            && placement.eligible_on_any_agent(n, cluster_state.reservations, now)
-                    });
-                if needed <= partition_size && k8s_would_fit {
+                // The pass leaves out nodes on dispatch cooldown, which can take the job soon.
+                let enough_once_cooled = || {
+                    let nodes = self.nodes.read();
+                    let eligible =
+                        |n: &&Node| placement.eligible(n, cluster_state.reservations, now);
+                    nodes.values().filter(eligible).count() >= needed
+                };
+                let refusal = placement
+                    .refusal_among(cluster_state.nodes, cluster_state.reservations, now)
+                    .filter(|_| needed <= partition_size && !enough_once_cooled());
+                if let Some(refusal) = refusal {
                     job_entry.set_pending_reason_desc(
                         PendingReason::BadConstraints,
-                        crate::script_placement::BATCH_SCRIPT_K8S_UNSUPPORTED,
+                        refusal.to_string(),
                     );
                     continue;
                 }
@@ -12818,12 +12852,7 @@ fn job_candidate_node_names(job: &Job, nodes: &[spur_core::node::Node]) -> Vec<S
 
     nodes
         .iter()
-        .filter(|node| {
-            placement.allows_name(&node.name)
-                && placement.in_partition(node)
-                && placement.has_features(node)
-                && node.can_ever_satisfy(&required)
-        })
+        .filter(|node| placement.could_use(node) && node.can_ever_satisfy(&required))
         .map(|n| n.name.clone())
         .collect()
 }
@@ -13020,6 +13049,21 @@ fn resource_impossible_reason(
         && !eligible.iter().any(unknown_inventory)
         && !eligible.iter().any(|n| n.can_ever_satisfy(&required));
     impossible.then_some(PendingReason::NodeConfigUnavailable)
+}
+
+/// Why the nodes that could hold the job refuse it, for one that no eligible node can ever hold.
+fn big_enough_node_refusal(
+    job: &Job,
+    nodes: &HashMap<String, Node>,
+    reservations: &[Reservation],
+) -> Option<NodeRefusal> {
+    let required = spur_sched::backfill::job_resource_request(job);
+    let big_enough = nodes.values().filter(|n| n.can_ever_satisfy(&required));
+    spur_sched::node_match::NodePlacement::new(job).refusal_among(
+        big_enough,
+        reservations,
+        Utc::now(),
+    )
 }
 
 /// Why a job no eligible node can ever hold would fit if the GPUs' reserved
@@ -14465,9 +14509,7 @@ fn new_distinct_nodes_needed<'o>(
         .into_iter()
         .filter(|name| {
             reuse.nodes.get(*name).is_some_and(|node| {
-                placement.allows_name(&node.name)
-                    && placement.in_partition(node)
-                    && placement.has_features(node)
+                placement.could_use(node)
                     && node.is_schedulable()
                     && !node.is_k0s_reserved()
                     && !reuse.filled.contains(&node.name)
@@ -17755,6 +17797,11 @@ state = "UP"
         assert_eq!(spec.uid, 65534, "runs as the unprivileged default identity");
         assert_eq!(spec.argv, vec!["/opt/nhc.sh".to_string()]);
         assert_eq!(
+            spec.origin,
+            Some(JobOrigin::Client),
+            "no SpurJob is behind it"
+        );
+        assert_eq!(
             spec.partition.as_deref(),
             Some("default"),
             "submitted into the node's own partition so the pin resolves"
@@ -18248,6 +18295,64 @@ state = "UP"
             vec![Some("n2".to_string())],
             "a node the leader cannot hear must not be sent a check"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_checks_go_to_native_nodes_only() {
+        // Half of the native nodes is one, half of all nodes would be two.
+        for (max_unavailable, checks) in [("0", 2), ("50%", 1)] {
+            let dir = TempDir::new().unwrap();
+            let mut config = config_with_checks(vec![health_check("/bin/true", 300)]);
+            config.health.max_unavailable = max_unavailable.into();
+            let cm = test_cluster_with_config(&dir, config).await;
+            for native in ["n1", "n2"] {
+                register_node(&cm, native, 8, 16000);
+            }
+            for virtual_node in ["k1", "k2"] {
+                register_virtual_node(&cm, virtual_node, 8, 16000);
+            }
+
+            cm.run_node_health_pass();
+            let checked = cm.health_active_node_names();
+            assert_eq!(checked.len(), checks, "{max_unavailable}: {checked:?}");
+            assert!(
+                checked.iter().all(|node| node.starts_with('n')),
+                "{max_unavailable}: {checked:?}"
+            );
+        }
+    }
+
+    /// A controller that still checked virtual nodes can leave a check waiting on one, also one that
+    /// is no longer configured, and can have drained one for a check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn older_health_checks_of_virtual_nodes_hold_nothing_up() {
+        let dir = TempDir::new().unwrap();
+        let check = health_check("/bin/true", 300);
+        let mut config = config_with_checks(vec![check.clone()]);
+        config.health.max_unavailable = "1".into();
+        let cm = test_cluster_with_config(&dir, config).await;
+        register_node(&cm, "n1", 8, 16000);
+        for name in ["k1", "k2"] {
+            register_virtual_node(&cm, name, 8, 16000);
+        }
+        let k1 = cm.get_node("k1").unwrap();
+        for idx in [0, 1] {
+            cm.submit_health_job(idx, &check, &k1).unwrap();
+        }
+        run_on(&cm, basic_spec("long"), "k2");
+        let reason = format!("{HEALTH_FORCE_DRAIN_PREFIX}running overdue check /bin/true");
+        cm.drain_node("k2", Some(reason), None).unwrap();
+        wait_for("k2 drained", || {
+            cm.get_node("k2")
+                .is_some_and(|n| n.state == NodeState::Draining)
+        });
+
+        cm.run_node_health_pass();
+        wait_for("n1 checked", || cm.pending_health_job(0, "n1").is_some());
+        wait_for("k2 back in service beside its job", || {
+            cm.get_node("k2")
+                .is_some_and(|n| matches!(n.state, NodeState::Mixed | NodeState::Allocated))
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -29286,45 +29391,239 @@ state = "UP"
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_batch_job_with_only_k8s_nodes_says_why_it_waits() {
-        let dir = TempDir::new().unwrap();
-        let cm = test_cluster(&dir).await;
-        register_node(&cm, "k1", 4, 8000);
-        register_node(&cm, "k2", 4, 8000);
-
-        let mut spec = basic_spec("driver");
-        spec.num_nodes = 2;
-        spec.num_tasks = 2;
-        spec.script = Some("#!/bin/bash\nsrun ./train\n".into());
-        let job_id = submit_and_wait(&cm, spec);
-        let snapshot = cm.get_job(job_id).unwrap();
-
-        let k8s = |name: &str| {
-            let mut node = cm.get_node(name).unwrap();
-            node.source = spur_core::node::NodeSource::Kubernetes {
-                namespace: "spur".into(),
-            };
-            node
+    /// Registers a node that the Kubernetes operator serves.
+    fn register_virtual_node(cm: &ClusterManager, name: &str, cpus: u32, mem: u64) {
+        let resources = ResourceSet {
+            cpus,
+            memory_mb: mem,
+            ..Default::default()
         };
-        let nodes = vec![k8s("k1"), k8s("k2")];
+        let source = NodeSource::Kubernetes {
+            namespace: "spur".into(),
+        };
+        cm.register_node(
+            name.into(),
+            name.into(),
+            resources,
+            "127.0.0.1".into(),
+            6818,
+            String::new(),
+            String::new(),
+            source,
+            HashMap::new(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        wait_for(&format!("virtual node '{name}' registered"), || {
+            cm.get_node(name).is_some()
+        });
+    }
+
+    /// One job of every kind that a virtual node refuses, and what it hears.
+    fn jobs_virtual_nodes_refuse() -> [(JobSpec, NodeRefusal); 4] {
+        let batch = JobSpec {
+            script: Some("#!/bin/bash\nsrun ./train\n".into()),
+            ..basic_spec("batch")
+        };
+        let salloc = JobSpec {
+            interactive: true,
+            script: Some("#!/bin/sh\nexec sleep infinity\n".into()),
+            ..basic_spec("salloc")
+        };
+        let command = JobSpec {
+            argv: vec!["./train".into()],
+            origin: Some(JobOrigin::Client),
+            ..basic_spec("command")
+        };
+        [
+            (batch, NodeRefusal::VirtualNodeRunsNoScript),
+            (salloc, NodeRefusal::VirtualNodeRunsOnlySpurJobs),
+            (srun_spec("srun"), NodeRefusal::VirtualNodeRunsOnlySpurJobs),
+            (command, NodeRefusal::VirtualNodeRunsOnlySpurJobs),
+        ]
+    }
+
+    /// The job's reason after a pass that found it no placement on `nodes`.
+    fn reason_when_unplaced(
+        cm: &ClusterManager,
+        job_id: JobId,
+        nodes: &[Node],
+        reservations: &[Reservation],
+    ) -> (PendingReason, String) {
         let state = spur_sched::traits::ClusterState {
             fabric: None,
-            preemption_handoffs: &std::collections::HashMap::new(),
-            busy_until: &std::collections::HashMap::new(),
+            preemption_handoffs: &HashMap::new(),
+            busy_until: &HashMap::new(),
             partition_node_usage: &Default::default(),
-            nodes: &nodes,
+            nodes,
             partitions: &[],
-            reservations: &[],
+            reservations,
             topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
-        cm.update_pending_reasons(&[&snapshot], &state);
+        cm.update_pending_reasons(&[&cm.get_job(job_id).unwrap()], &state);
         let job = cm.get_job(job_id).unwrap();
-        assert_eq!(job.pending_reason, PendingReason::BadConstraints);
+        (job.pending_reason.clone(), job.state_reason())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_with_too_few_native_nodes_says_why_it_waits() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 4, 8000);
+
+        for (spec, refusal) in jobs_virtual_nodes_refuse() {
+            let name = spec.name.clone();
+            let id = submit_and_wait(
+                &cm,
+                JobSpec {
+                    num_nodes: 2,
+                    num_tasks: 2,
+                    ..spec
+                },
+            );
+            assert_eq!(
+                reason_when_unplaced(&cm, id, &cm.get_nodes(), &[]),
+                (PendingReason::BadConstraints, refusal.to_string()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A pass leaves out a node on dispatch cooldown, which takes the job once that is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_whose_node_is_cooling_down_is_not_told_that_nodes_refuse_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 4, 8000);
+        let id = submit_and_wait(&cm, srun_spec("waits-for-n1"));
+        let in_the_pass = [cm.get_node("k1").unwrap()];
         assert_eq!(
-            job.state_reason(),
-            crate::script_placement::BATCH_SCRIPT_K8S_UNSUPPORTED
+            reason_when_unplaced(&cm, id, &in_the_pass, &[]).0,
+            PendingReason::Resources
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_node_list_of_nodes_that_refuse_the_job() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_virtual_node(&cm, "k1", 4, 8000);
+        for (spec, refusal) in jobs_virtual_nodes_refuse() {
+            let name = spec.name.clone();
+            let spec = JobSpec {
+                nodelist: Some("k1".into()),
+                ..spec
+            };
+            let err = cm.submit_job(spec).expect_err(&name);
+            assert_eq!(err.to_string(), refusal.to_string(), "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_job_says_that_it_waits_for_nodes_which_can_run_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 4, 8000);
+        let id = submit_and_wait(&cm, k8s_cluster_spec("dev", "dev"));
+        assert_eq!(
+            reason_when_unplaced(&cm, id, &cm.get_nodes(), &[]),
+            (
+                PendingReason::BadConstraints,
+                NodeRefusal::NoClusterSupport.to_string()
+            )
+        );
+    }
+
+    /// The list was fine when the job was submitted: k1 had not registered yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_that_names_a_node_which_refuses_it_says_so() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_node(&cm, "n2", 4, 8000);
+        let id = submit_and_wait(
+            &cm,
+            JobSpec {
+                num_nodes: 2,
+                num_tasks: 2,
+                nodelist: Some("k1".into()),
+                ..srun_spec("names-k1")
+            },
+        );
+        register_virtual_node(&cm, "k1", 4, 8000);
+
+        assert_eq!(
+            reason_when_unplaced(&cm, id, &cm.get_nodes(), &[]),
+            (
+                PendingReason::BadConstraints,
+                NodeRefusal::VirtualNodeRunsOnlySpurJobs.to_string()
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_too_big_for_native_nodes_hears_that_the_bigger_ones_refuse_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 16, 8000);
+
+        let submit = |cpus_per_task| {
+            let spec = JobSpec {
+                cpus_per_task,
+                ..srun_spec("big")
+            };
+            submit_and_wait(&cm, spec)
+        };
+        let (fits_k1, fits_nothing) = (submit(8), submit(32));
+        cm.refresh_pending_reasons();
+        let reason = |id| {
+            let job = cm.get_job(id).unwrap();
+            (job.pending_reason.clone(), job.pending_reason_desc.clone())
+        };
+        assert_eq!(
+            reason(fits_k1),
+            (
+                PendingReason::BadConstraints,
+                Some(NodeRefusal::VirtualNodeRunsOnlySpurJobs.to_string())
+            )
+        );
+        assert_eq!(
+            reason(fits_nothing),
+            (PendingReason::NodeConfigUnavailable, None)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_node_that_refuses_the_job_does_not_hide_maintenance_on_the_others() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 4, 8000);
+        let id = submit_and_wait(&cm, srun_spec("fenced"));
+        let now = Utc::now();
+        let maintenance = Reservation {
+            name: "maintenance".into(),
+            start_time: now + chrono::Duration::minutes(30),
+            end_time: now + chrono::Duration::hours(2),
+            nodes: vec!["n1".into()],
+            accounts: Vec::new(),
+            users: Vec::new(),
+            flags: spur_core::reservation::ReservationFlags {
+                maint: true,
+                ..Default::default()
+            },
+            owner: String::new(),
+            partition: None,
+        };
+        assert_eq!(
+            reason_when_unplaced(&cm, id, &cm.get_nodes(), &[maintenance]).0,
+            PendingReason::ReservedMaintenance
         );
     }
 
@@ -37283,6 +37582,31 @@ state = "UP"
             "must never place on the Down node n1: {:?}",
             assignment.nodes
         );
+    }
+
+    /// A credit that covers the job becomes its node list, so crediting k1 would strand it there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_is_not_credited_a_node_that_refuses_the_job() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 8, 16000);
+        register_virtual_node(&cm, "k1", 8, 16000);
+        let nodes = cm.nodes.read();
+        let charge = |spec| {
+            let job = Job::new(1, spec);
+            new_distinct_nodes_needed(&job, ["k1"], &ReuseView::uncapped(&nodes))
+        };
+
+        for (spec, _) in jobs_virtual_nodes_refuse() {
+            let name = spec.name.clone();
+            assert_eq!(charge(spec), (1, HashSet::new()), "{name}");
+        }
+        let spurjob = JobSpec {
+            argv: vec!["./train".into()],
+            origin: Some(JobOrigin::K8sOperator),
+            ..basic_spec("spurjob")
+        };
+        assert_eq!(charge(spurjob), (0, HashSet::from(["k1".to_string()])));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

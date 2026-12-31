@@ -6,6 +6,7 @@ srun
     name: "hostname"
     num_nodes: 1
     num_tasks: 1
+    origin: Client
     script: "#!/bin/bash\nhostname\n"
     srun_job: true
     submit_line: "srun --test"

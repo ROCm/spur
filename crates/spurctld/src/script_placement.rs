@@ -7,10 +7,8 @@ use std::collections::HashSet;
 
 use spur_core::job::JobSpec;
 use spur_core::node::{Node, NodeSource};
+use spur_core::node_eligibility::NodeRefusal;
 use spur_core::script_placement::{ResolvedPlacement, ScriptPlacement};
-
-pub const BATCH_SCRIPT_K8S_UNSUPPORTED: &str =
-    "batch scripts cannot run on K8s virtual agents, which launch only SpurJobs";
 
 /// Why a run cannot be dispatched with the placement it resolved to.
 #[derive(Debug, PartialEq, Eq)]
@@ -34,7 +32,9 @@ pub fn resolve_run_placement(
         return Ok(scanned);
     }
     if nodes.iter().any(Node::is_kubernetes) {
-        return Err(PlacementRefusal::Hold(BATCH_SCRIPT_K8S_UNSUPPORTED.into()));
+        return Err(PlacementRefusal::Hold(
+            NodeRefusal::VirtualNodeRunsNoScript.to_string(),
+        ));
     }
     let resolved = requested_placement(spec, cluster_default).resolve(script);
     let outdated: Vec<&str> = nodes
@@ -65,15 +65,15 @@ fn requested_placement(spec: &JobSpec, cluster_default: ScriptPlacement) -> Scri
     }
 }
 
-/// Reject at submit a batch job whose `--nodelist` leaves too few native nodes: an
-/// additive list must all be used, and a candidate pool must hold enough.
-pub fn validate_batch_nodelist(
+/// Reject at submit a job that virtual nodes refuse and whose `--nodelist` leaves too few native
+/// ones: an additive list must all be used, and a candidate pool must hold enough.
+pub fn validate_native_nodelist(
     spec: &JobSpec,
     node_source: impl Fn(&str) -> Option<NodeSource>,
-) -> Result<(), String> {
-    if !spec.needs_native_nodes() {
+) -> Result<(), NodeRefusal> {
+    let Some(refusal) = spec.virtual_node_refusal() else {
         return Ok(());
-    }
+    };
     let Some(nodelist) = spec.nodelist.as_deref().filter(|s| !s.is_empty()) else {
         return Ok(());
     };
@@ -91,7 +91,7 @@ pub fn validate_batch_nodelist(
         listed.len() - k8s < needed
     };
     if impossible {
-        return Err(BATCH_SCRIPT_K8S_UNSUPPORTED.into());
+        return Err(refusal);
     }
     Ok(())
 }
@@ -99,6 +99,7 @@ pub fn validate_batch_nodelist(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spur_core::job::JobOrigin;
     use spur_core::node::CAP_SCRIPT_PLACEMENT;
 
     fn spec(script: &str, requested: Option<ScriptPlacement>) -> JobSpec {
@@ -244,7 +245,9 @@ mod tests {
 
     #[test]
     fn a_batch_run_that_includes_a_k8s_node_is_held() {
-        let held = Err(PlacementRefusal::Hold(BATCH_SCRIPT_K8S_UNSUPPORTED.into()));
+        let held = Err(PlacementRefusal::Hold(
+            NodeRefusal::VirtualNodeRunsNoScript.to_string(),
+        ));
 
         assert_eq!(
             resolve_run_placement(
@@ -346,9 +349,9 @@ mod tests {
             ..spec("./runner.sh\n", None)
         };
         let check =
-            |nodelist, num_nodes| validate_batch_nodelist(&pinned(nodelist, num_nodes), source);
+            |nodelist, num_nodes| validate_native_nodelist(&pinned(nodelist, num_nodes), source);
 
-        let rejected = Err(BATCH_SCRIPT_K8S_UNSUPPORTED.to_string());
+        let rejected = Err(NodeRefusal::VirtualNodeRunsNoScript);
         assert_eq!(check("k[1-2]", 2), rejected);
         assert_eq!(check("k1,n1", 2), rejected, "a pool with one native node");
         assert_eq!(check("k1", 2), rejected, "an additive list must use k1");
@@ -362,11 +365,27 @@ mod tests {
             check("n1", 2).is_ok(),
             "the rest may come from native nodes"
         );
-        let spurjob = JobSpec {
-            script: None,
-            argv: vec!["./train".into()],
+
+        let salloc = JobSpec {
+            interactive: true,
             ..pinned("k1,k2", 2)
         };
-        assert!(validate_batch_nodelist(&spurjob, source).is_ok());
+        let command = |origin| JobSpec {
+            script: None,
+            argv: vec!["./train".into()],
+            origin,
+            ..pinned("k1,k2", 2)
+        };
+        let clients = command(Some(JobOrigin::Client));
+        for refused in [salloc, clients] {
+            assert_eq!(
+                validate_native_nodelist(&refused, source),
+                Err(NodeRefusal::VirtualNodeRunsOnlySpurJobs)
+            );
+        }
+        for origin in [Some(JobOrigin::K8sOperator), None] {
+            let spurjob = command(origin);
+            assert_eq!(validate_native_nodelist(&spurjob, source), Ok(()));
+        }
     }
 }

@@ -9,7 +9,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use crate::job::JobSpec;
+use crate::job::{JobOrigin, JobSpec};
 use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::launch_kind::{AllocationOrigin, LaunchKind};
 
@@ -51,8 +51,6 @@ pub enum Change {
     SallocK8sKeepsHeldLaunch,
     /// salloc will complete its job with the shell's exit status instead of cancelling it.
     SallocCompletesWithShellExit,
-    /// Only jobs the Kubernetes operator submitted will run on its virtual nodes.
-    VirtualNodesOnlyForOperatorJobs,
 }
 
 /// A kind-dependent behavior: one row of the contract.
@@ -60,6 +58,8 @@ pub enum Change {
 pub enum BehaviorId {
     /// The scheduler keeps the job off Kubernetes virtual nodes.
     NeedsNativeNodes,
+    /// The scheduler keeps the job off nodes whose agent cannot run a job's cluster.
+    NeedsClusterCapableNodes,
     /// `JobKeepalive` keeps the job alive, and `InactiveLimit` reaps it once its client goes
     /// quiet.
     ClientAttached,
@@ -158,9 +158,9 @@ impl Column {
             .collect()
     }
 
-    /// The smallest spec of this column: one task on one node, a script that launches no steps
-    /// (a workload runs `argv` instead), and for a cluster column a one-control-plane cluster on
-    /// whole nodes. Tests set the owner and whatever else their case needs.
+    /// The smallest spec of this column: one task on one node, a script that launches no steps (a
+    /// workload is a SpurJob's `argv` instead), and for a cluster column one control plane on whole
+    /// nodes. Tests set the owner and whatever else their case needs.
     pub fn reference_spec(self) -> JobSpec {
         let mut spec = JobSpec {
             name: "reference".into(),
@@ -169,6 +169,7 @@ impl Column {
             cpus_per_task: 1,
             work_dir: "/tmp".into(),
             script: Some("#!/bin/bash\ntrue\n".into()),
+            origin: Some(JobOrigin::Client),
             ..Default::default()
         };
         match self.kind {
@@ -181,6 +182,7 @@ impl Column {
             LaunchKind::Workload => {
                 spec.script = None;
                 spec.argv = vec!["true".into()];
+                spec.origin = Some(JobOrigin::K8sOperator);
             }
         }
         if self.cluster {
@@ -202,8 +204,9 @@ impl Column {
 }
 
 impl BehaviorId {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::NeedsNativeNodes,
+        Self::NeedsClusterCapableNodes,
         Self::ClientAttached,
         Self::RequeueAllowed,
         Self::CancelledOnPrologFailure,
@@ -226,7 +229,7 @@ impl BehaviorId {
 
     pub fn owner(self) -> Layer {
         match self {
-            Self::NeedsNativeNodes => Layer::Scheduler,
+            Self::NeedsNativeNodes | Self::NeedsClusterCapableNodes => Layer::Scheduler,
             Self::HoldsForInteractiveSession => Layer::Agent,
             Self::ClientAttached
             | Self::RequeueAllowed
@@ -255,11 +258,20 @@ impl BehaviorId {
                 LaunchKind::Batch => {
                     yes("a virtual node's agent launches only SpurJob Pods, never a script")
                 }
-                LaunchKind::Allocation(_) | LaunchKind::Workload => {
-                    no("virtual nodes take every job but a batch script")
-                        .changing(Change::VirtualNodesOnlyForOperatorJobs)
+                LaunchKind::Allocation(_) => {
+                    yes("a virtual node's agent can neither register nor hold an allocation")
+                }
+                LaunchKind::Workload if cluster => {
+                    yes("a virtual node has no spurd to run the cluster's k0s")
+                }
+                LaunchKind::Workload => {
+                    no("a SpurJob runs as Pods there; `JobSpec::origin` keeps other commands away")
                 }
             },
+            Self::NeedsClusterCapableNodes if cluster => {
+                yes("each of its nodes runs a member of the cluster")
+            }
+            Self::NeedsClusterCapableNodes => no("the job has no cluster"),
             Self::ClientAttached => match kind {
                 LaunchKind::Allocation(_) => {
                     yes("the client holding the allocation keeps it alive")
@@ -443,24 +455,25 @@ mod tests {
         fn position(behavior: BehaviorId) -> usize {
             match behavior {
                 BehaviorId::NeedsNativeNodes => 0,
-                BehaviorId::ClientAttached => 1,
-                BehaviorId::RequeueAllowed => 2,
-                BehaviorId::CancelledOnPrologFailure => 3,
-                BehaviorId::NeedsCommand => 4,
-                BehaviorId::RegistersAllocation => 5,
-                BehaviorId::ClientEndsRun => 6,
-                BehaviorId::PtyExitEndsRun => 7,
-                BehaviorId::EndsCopyByCopy => 8,
-                BehaviorId::AcceptsClusterRequest => 9,
-                BehaviorId::RunsAgainAfterStart => 10,
-                BehaviorId::Suspendable => 11,
-                BehaviorId::PreemptionSuspends => 12,
-                BehaviorId::StartReleasedAtDispatch => 13,
-                BehaviorId::ClusterEnvironment => 14,
-                BehaviorId::ClusterStartGate => 15,
-                BehaviorId::BatchHostByDefault => 16,
-                BehaviorId::OneTaskPerNode => 17,
-                BehaviorId::HoldsForInteractiveSession => 18,
+                BehaviorId::NeedsClusterCapableNodes => 1,
+                BehaviorId::ClientAttached => 2,
+                BehaviorId::RequeueAllowed => 3,
+                BehaviorId::CancelledOnPrologFailure => 4,
+                BehaviorId::NeedsCommand => 5,
+                BehaviorId::RegistersAllocation => 6,
+                BehaviorId::ClientEndsRun => 7,
+                BehaviorId::PtyExitEndsRun => 8,
+                BehaviorId::EndsCopyByCopy => 9,
+                BehaviorId::AcceptsClusterRequest => 10,
+                BehaviorId::RunsAgainAfterStart => 11,
+                BehaviorId::Suspendable => 12,
+                BehaviorId::PreemptionSuspends => 13,
+                BehaviorId::StartReleasedAtDispatch => 14,
+                BehaviorId::ClusterEnvironment => 15,
+                BehaviorId::ClusterStartGate => 16,
+                BehaviorId::BatchHostByDefault => 17,
+                BehaviorId::OneTaskPerNode => 18,
+                BehaviorId::HoldsForInteractiveSession => 19,
             }
         }
         let positions: Vec<usize> = BehaviorId::ALL.into_iter().map(position).collect();
@@ -523,7 +536,11 @@ mod tests {
             let mut run = Job::new(1, spec.clone());
             run.srun_step_dispatch = kind.registers_allocation(true);
             let decided = match behavior {
-                BehaviorId::NeedsNativeNodes => Some(kind.needs_native_nodes()),
+                BehaviorId::NeedsNativeNodes => Some(spec.virtual_node_refusal().is_some()),
+                BehaviorId::NeedsClusterCapableNodes => {
+                    let incapable = crate::node::Node::new("n1".into(), Default::default());
+                    Some(spec.node_refusal(&incapable).is_some())
+                }
                 BehaviorId::ClientAttached => Some(kind.client_attached()),
                 // RequeueJob checks the cluster request separately, with its own error.
                 BehaviorId::RequeueAllowed => {
@@ -579,16 +596,14 @@ mod tests {
                 Change::SallocRegistersAllocation => 0,
                 Change::SallocK8sKeepsHeldLaunch => 1,
                 Change::SallocCompletesWithShellExit => 2,
-                Change::VirtualNodesOnlyForOperatorJobs => 3,
             }
         }
         let changes = [
             Change::SallocRegistersAllocation,
             Change::SallocK8sKeepsHeldLaunch,
             Change::SallocCompletesWithShellExit,
-            Change::VirtualNodesOnlyForOperatorJobs,
         ];
-        assert_eq!(changes.map(position), [0, 1, 2, 3]);
+        assert_eq!(changes.map(position), [0, 1, 2]);
         for change in changes {
             assert!(
                 every_cell()

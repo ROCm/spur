@@ -43,8 +43,7 @@ per-node ledger on each agent (spurd). Changes to it are agent-side behavior cha
   `cpu_is_heterogeneous`. A wrong selection silently over- or under-allocates.
 - The k0s gate is in `matches()`, not `eligible()`, and `matches_ignoring_k0s()` exists so the
   pending-reason classifier can say "would match if not k0s-reserved". Likewise
-  `eligible_on_any_agent()` omits the batch-job K8s exclusion so the classifier can tell when
-  K8s nodes alone would have fit.
+  `refusal_among()` tells it when nodes the job would otherwise get can never run it.
 - Node filtering also drops agents that would misplace a job's batch script
   (`without_misplacing_agents()`, `None` when an additive `--nodelist` names one). Semantics:
   `docs/knowledge/execution/job-execution.md` (script placement).

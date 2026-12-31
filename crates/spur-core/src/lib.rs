@@ -44,6 +44,7 @@ pub mod native_peer;
 pub mod native_replay;
 pub mod native_service;
 pub mod node;
+pub mod node_eligibility;
 pub mod partition;
 pub mod partition_limits;
 pub mod peer;

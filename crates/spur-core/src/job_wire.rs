@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use spur_proto::proto;
 
 use crate::gpu_request::{resolve_gpu_demand, GpuRequest};
-use crate::job::{JobSpec, SwitchRequest};
+use crate::job::{JobOrigin, JobSpec, SwitchRequest};
 use crate::k8s_job::{K8sDistro, K8sJobSpec};
 use crate::script_placement::ScriptPlacement;
 
@@ -144,6 +144,7 @@ impl JobSpec {
             client_keepalive: spec.client_keepalive,
             script_placement,
             k8s,
+            origin: origin_from_wire(spec.origin),
         })
     }
 
@@ -235,6 +236,7 @@ impl JobSpec {
             client_keepalive: self.client_keepalive,
             script_placement: ScriptPlacement::to_wire(self.script_placement),
             k8s: self.k8s.as_ref().map(k8s_to_wire),
+            origin: origin_to_wire(self.origin).into(),
         }
     }
 
@@ -250,6 +252,8 @@ impl JobSpec {
         if let (Some(minimum), Some(limit)) = (self.time_min, self.time_limit) {
             wire.time_min = Some(duration_to_wire(minimum.min(limit)));
         }
+        // The peer's operator has no SpurJob for it, so it could never launch it.
+        wire.origin = proto::JobOrigin::Client.into();
         wire
     }
 
@@ -347,6 +351,23 @@ fn k8s_to_wire(spec: &K8sJobSpec) -> proto::K8sClusterSpec {
         name: spec.name.clone(),
         distro: spec.distro.as_str().to_owned(),
         control_plane: spec.control_plane,
+    }
+}
+
+/// An origin that only a newer version knows counts as not given.
+fn origin_from_wire(origin: i32) -> Option<JobOrigin> {
+    match proto::JobOrigin::try_from(origin) {
+        Ok(proto::JobOrigin::Client) => Some(JobOrigin::Client),
+        Ok(proto::JobOrigin::K8sOperator) => Some(JobOrigin::K8sOperator),
+        Ok(proto::JobOrigin::Unspecified) | Err(_) => None,
+    }
+}
+
+fn origin_to_wire(origin: Option<JobOrigin>) -> proto::JobOrigin {
+    match origin {
+        Some(JobOrigin::Client) => proto::JobOrigin::Client,
+        Some(JobOrigin::K8sOperator) => proto::JobOrigin::K8sOperator,
+        None => proto::JobOrigin::Unspecified,
     }
 }
 
@@ -495,6 +516,7 @@ mod tests {
                 control_plane: 3,
                 submit_grant_unverifiable: false,
             }),
+            origin: Some(JobOrigin::K8sOperator),
         }
     }
 
@@ -645,6 +667,7 @@ mod tests {
                 distro: "k0s".into(),
                 control_plane: 3,
             }),
+            origin: proto::JobOrigin::K8sOperator.into(),
         };
         assert_eq!(every_wire_field_set().to_wire(), expected);
     }
@@ -738,6 +761,36 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(core.gres, ["gpu:2", "license:matlab:1"]);
+    }
+
+    #[test]
+    fn an_origin_is_read_as_sent_or_not_at_all() {
+        use proto::JobOrigin as Wire;
+        let known = [
+            (Wire::Unspecified, None),
+            (Wire::Client, Some(JobOrigin::Client)),
+            (Wire::K8sOperator, Some(JobOrigin::K8sOperator)),
+        ];
+        let known = known.map(|(wire, origin)| (i32::from(wire), origin));
+        for (origin, read) in known.into_iter().chain([(99, None)]) {
+            let spec = proto::JobSpec {
+                origin,
+                ..Default::default()
+            };
+            assert_eq!(decoded(spec).origin, read, "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_peer_gets_every_job_as_a_clients() {
+        for origin in [None, Some(JobOrigin::Client), Some(JobOrigin::K8sOperator)] {
+            let job = JobSpec {
+                origin,
+                ..Default::default()
+            };
+            let client = i32::from(proto::JobOrigin::Client);
+            assert_eq!(job.to_peer_wire().origin, client, "{origin:?}");
+        }
     }
 
     #[test]

@@ -79,6 +79,10 @@ they share the WAL schema.
 - Only responding nodes in `Idle`, `Allocated`, or `Mixed` are checked
   (`node_off_limits_for_health`); down, drained, and not-responding nodes are
   skipped.
+- K8s virtual nodes are never checked, since their agent refuses a job that has
+  no SpurJob. A check that an older controller left on one does not count toward
+  `max_unavailable`, and one drained for a check is resumed without waiting for
+  it to empty.
 
 ## K8s operator deployment
 

@@ -15,7 +15,8 @@ pub enum LaunchKind {
     /// Nodes held for a client that runs its work as steps.
     Allocation(AllocationOrigin),
     /// Scriptless work outside an allocation: argv is all it runs. This describes the spec, not
-    /// its source; a SpurJob is one such job, but so is any argv-only submission.
+    /// its source; a SpurJob is one such job, but so is any argv-only submission. `JobSpec::origin`
+    /// tells them apart.
     Workload,
 }
 
@@ -55,14 +56,6 @@ impl LaunchKind {
         Self::Allocation(AllocationOrigin::Srun { pty: true }),
         Self::Workload,
     ];
-
-    /// Kept off Kubernetes virtual nodes, whose agents launch only SpurJobs.
-    pub fn needs_native_nodes(self) -> bool {
-        match self {
-            Self::Batch => true,
-            Self::Allocation(_) | Self::Workload => false,
-        }
-    }
 
     /// A client keeps the job alive with `JobKeepalive`, and `InactiveLimit` reaps the job
     /// once that client goes quiet.
@@ -299,15 +292,6 @@ mod tests {
         }
         let positions: Vec<usize> = LaunchKind::ALL.into_iter().map(position).collect();
         assert_eq!(positions, (0..LaunchKind::ALL.len()).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn only_a_batch_job_needs_native_nodes() {
-        let needing: Vec<_> = LaunchKind::ALL
-            .into_iter()
-            .filter(|kind| kind.needs_native_nodes())
-            .collect();
-        assert_eq!(needing, [LaunchKind::Batch]);
     }
 
     #[test]
