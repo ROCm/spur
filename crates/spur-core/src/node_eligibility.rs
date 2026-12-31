@@ -7,7 +7,7 @@
 
 use crate::job::{JobOrigin, JobSpec};
 use crate::launch_kind::LaunchKind;
-use crate::node::Node;
+use crate::node::{Node, CAP_K8S_JOB_CLUSTER};
 
 /// Why a node can never run a job, worded for the job's owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -16,12 +16,20 @@ pub enum NodeRefusal {
     VirtualNodeRunsNoScript,
     #[error("this job cannot run on K8s virtual agents, which launch only SpurJobs")]
     VirtualNodeRunsOnlySpurJobs,
+    #[error(
+        "Kubernetes cluster jobs need nodes whose spurd supports them and runs as root \
+         (capability {CAP_K8S_JOB_CLUSTER})"
+    )]
+    NoClusterSupport,
 }
 
 impl JobSpec {
     /// Why the Kubernetes operator's virtual nodes cannot run this job: their agent looks up the
     /// SpurJob behind every launch and refuses a job that has none.
     pub fn virtual_node_refusal(&self) -> Option<NodeRefusal> {
+        if self.k8s.is_some() {
+            return Some(NodeRefusal::NoClusterSupport);
+        }
         match self.launch_kind() {
             LaunchKind::Batch => Some(NodeRefusal::VirtualNodeRunsNoScript),
             LaunchKind::Allocation(_) => Some(NodeRefusal::VirtualNodeRunsOnlySpurJobs),
@@ -34,9 +42,11 @@ impl JobSpec {
     }
 
     pub fn node_refusal(&self, node: &Node) -> Option<NodeRefusal> {
-        node.is_kubernetes()
-            .then(|| self.virtual_node_refusal())
-            .flatten()
+        if node.is_kubernetes() {
+            return self.virtual_node_refusal();
+        }
+        (self.k8s.is_some() && !node.supports(CAP_K8S_JOB_CLUSTER))
+            .then_some(NodeRefusal::NoClusterSupport)
     }
 }
 
@@ -104,11 +114,39 @@ mod tests {
     }
 
     #[test]
-    fn a_native_node_refuses_nothing() {
+    fn a_job_without_a_cluster_runs_on_any_native_node() {
         let native = Node::new("n1".into(), Default::default());
         for kind in LaunchKind::ALL {
             for origin in ORIGINS {
                 assert_eq!(job(kind, origin).node_refusal(&native), None, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cluster_job_is_told_the_capability_as_admins_see_it() {
+        assert_eq!(
+            NodeRefusal::NoClusterSupport.to_string(),
+            "Kubernetes cluster jobs need nodes whose spurd supports them and runs as root \
+             (capability k8s-job-cluster)"
+        );
+    }
+
+    #[test]
+    fn a_cluster_job_runs_only_where_its_cluster_can() {
+        let native = Node::new("n1".into(), Default::default());
+        let mut capable = native.clone();
+        capable.capabilities = vec![CAP_K8S_JOB_CLUSTER.into()];
+        for column in Column::all().into_iter().filter(|column| column.cluster) {
+            let job = column.reference_spec();
+            assert_eq!(job.node_refusal(&capable), None, "{column:?}");
+            for refusing in [&native, &virtual_node()] {
+                assert_eq!(
+                    job.node_refusal(refusing),
+                    Some(NodeRefusal::NoClusterSupport),
+                    "{column:?} on {}",
+                    refusing.name
+                );
             }
         }
     }

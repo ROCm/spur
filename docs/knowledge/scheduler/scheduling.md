@@ -35,7 +35,8 @@ immediate trials) driven by `spurctld/src/scheduler_loop.rs`. Crate-local constr
   (`node_eligibility.rs`), whose text is the reason the user reads. A K8s virtual node refuses every
   job but a SpurJob, because the operator's agent looks up the SpurJob behind each launch: a script
   or an allocation by its launch kind, any other command by `JobSpec.origin`. An unset origin is not
-  refused (`crates/spur-core/AGENTS.md`).
+  refused (`crates/spur-core/AGENTS.md`). A node without `CAP_K8S_JOB_CLUSTER` refuses a Kubernetes
+  cluster job.
 - Answer any new question about a job's nodes with `NodePlacement::could_use()`, which adds the
   refusal to the name, partition and feature filters. Leaving it out goes wrong quietly: an
   admission credit on a refusing node becomes a node list the job can never start on, and a victim
@@ -199,7 +200,7 @@ resolves QOS, then partition, then global. Full rules: `docs/admin-guide/account
 (`not_responding`, `cpus_per_gpu`, `core_layout`, `layout_blocked_cpus`, `reserved_cpus`,
 `layout_fingerprint`, and the node's `source` and `capabilities`), otherwise trials diverge from
 real placement. The `PlacementRequest` copy also keeps what `JobSpec::node_refusal` reads (the
-launch flags and `origin`) and what the
+launch flags, `origin` and `k8s`) and what the
 [script placement](../execution/job-execution.md#script-placement) agent check reads: the
 requested placement, `mpi`, and the launcher scan as `ResolvedPlacement::stand_in_script`, never
 the script. Release credit follows the

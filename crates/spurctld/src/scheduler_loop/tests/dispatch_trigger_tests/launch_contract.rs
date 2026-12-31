@@ -56,7 +56,9 @@ async fn the_controller_meets_the_launch_contract() {
                 ),
                 BehaviorId::BatchHostByDefault => Some(placed_on_batch_host_by_default(column)),
                 BehaviorId::OneTaskPerNode => Some(fewer_tasks_than_nodes_refused(column).await),
-                BehaviorId::NeedsNativeNodes | BehaviorId::HoldsForInteractiveSession => None,
+                BehaviorId::NeedsNativeNodes
+                | BehaviorId::NeedsClusterCapableNodes
+                | BehaviorId::HoldsForInteractiveSession => None,
             };
             assert_eq!(
                 observed.is_some(),

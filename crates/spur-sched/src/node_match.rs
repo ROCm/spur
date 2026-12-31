@@ -808,6 +808,9 @@ mod tests {
                     BehaviorId::NeedsNativeNodes => {
                         Some(!NodePlacement::new(&job).eligible(&k8s, &[], now))
                     }
+                    BehaviorId::NeedsClusterCapableNodes => {
+                        Some(!NodePlacement::new(&job).eligible(&node("n1"), &[], now))
+                    }
                     BehaviorId::ClientAttached
                     | BehaviorId::RequeueAllowed
                     | BehaviorId::CancelledOnPrologFailure

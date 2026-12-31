@@ -29441,6 +29441,22 @@ state = "UP"
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_job_says_that_it_waits_for_nodes_which_can_run_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster_with_cluster_jobs(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 4, 8000);
+        let id = submit_and_wait(&cm, k8s_cluster_spec("dev", "dev"));
+        assert_eq!(
+            reason_when_unplaced(&cm, id),
+            (
+                PendingReason::BadConstraints,
+                NodeRefusal::NoClusterSupport.to_string()
+            )
+        );
+    }
+
     /// The list was fine when the job was submitted: k1 had not registered yet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_that_names_a_node_which_refuses_it_says_so() {

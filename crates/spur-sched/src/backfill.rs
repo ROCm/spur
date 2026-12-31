@@ -2362,7 +2362,7 @@ mod tests {
     use super::*;
     use spur_core::device::Device;
     use spur_core::job::JobSpec;
-    use spur_core::node::{NodeSource, NodeState, CAP_SCRIPT_PLACEMENT};
+    use spur_core::node::{NodeSource, NodeState, CAP_K8S_JOB_CLUSTER, CAP_SCRIPT_PLACEMENT};
     use spur_core::partition::Partition;
     use spur_core::resource::{ResourceAllocations, ResourceSet};
     use spur_core::script_placement::ScriptPlacement;
@@ -5965,6 +5965,37 @@ mod tests {
             schedule_with_placement_default(&runner_job(2, 1, None), &nodes, ScriptPlacement::Auto);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].nodes, ["node002"]);
+    }
+
+    #[test]
+    fn a_cluster_job_goes_only_to_nodes_that_can_run_its_cluster() {
+        let mut nodes = make_nodes(3);
+        let mut cluster = runner_job(1, 2, None);
+        cluster.spec.exclusive = true;
+        cluster.spec.k8s = Some(spur_core::k8s_job::K8sJobSpec {
+            name: "dev".into(),
+            distro: Default::default(),
+            control_plane: 1,
+            submit_grant_unverifiable: false,
+        });
+        let place = |job: &Job, nodes: &[Node]| {
+            let mut placed: Vec<String> =
+                schedule_with_placement_default(job, nodes, ScriptPlacement::Auto)
+                    .into_iter()
+                    .flat_map(|assignment| assignment.nodes)
+                    .collect();
+            placed.sort();
+            placed
+        };
+        let none: [&str; 0] = [];
+
+        nodes[2].capabilities = vec![CAP_K8S_JOB_CLUSTER.into()];
+        assert_eq!(place(&cluster, &nodes), none, "one such node is too few");
+        nodes[1].capabilities = vec![CAP_K8S_JOB_CLUSTER.into()];
+        assert_eq!(place(&cluster, &nodes), ["node002", "node003"]);
+
+        cluster.spec.nodelist = Some("node001".into());
+        assert_eq!(place(&cluster, &nodes), none, "it names one that cannot");
     }
 
     #[test]

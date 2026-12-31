@@ -55,10 +55,10 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
   decides from the sources the controller can re-read for the owner. An owner none of
   them permits has the job held with the reason and cancelled by the system; a source
   that cannot be read yet (accounting cache cold, group lookup failed) backs the job
-  off and never cancels it. A node without `CAP_K8S_JOB_CLUSTER` (too old, or `spurd` not
-  running as root) defers the job the same way (`defer_job_without_spending_requeues`): the
-  job stays pending with the reason naming the nodes and never spends `max_batch_requeue`,
-  so it starts by itself once the agents are fixed.
+  off and never cancels it. The scheduler keeps the job off nodes without
+  `CAP_K8S_JOB_CLUSTER` (too old, or `spurd` not running as root). One that lost it after the
+  placement defers the job the same way (`defer_job_without_spending_requeues`): the reason
+  names the node, and the job never spends `max_batch_requeue`.
 
 ## 2. Agent-side launch
 

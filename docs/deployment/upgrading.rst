@@ -36,6 +36,18 @@ one took a place under ``max_unavailable``, and a node that stayed busy for
 stay in the queue: remove the jobs named ``_spur-health.<number>.<node>`` with
 ``scancel``.
 
+Nodes of a Kubernetes cluster job
+---------------------------------
+
+The scheduler now places a cluster job (``sbatch --k8s``) only on nodes whose
+``spurd`` supports cluster jobs and runs as root. It used to pick any node, and a
+job that got another one went back to the queue, often for the same node. Users no
+longer have to exclude such nodes.
+
+The reason of a job that waits because of this has changed. It used to name the
+nodes at fault. It now says what a node needs, and ``scontrol show node`` lists
+``k8s-job-cluster`` under ``Capabilities=`` for the nodes that have it.
+
 Time limits of sbatch
 ---------------------
 
