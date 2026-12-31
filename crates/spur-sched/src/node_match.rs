@@ -200,19 +200,19 @@ impl<'a> NodePlacement<'a> {
             .find_map(|node| self.job.spec.node_refusal(node))
     }
 
-    /// Why a node that an additive `--nodelist` names refuses the job, which then cannot start:
-    /// placing it on other nodes would silently drop the one it asked for.
+    /// [`refusal_among`](Self::refusal_among) the nodes that an additive `--nodelist` names. Such a
+    /// job cannot start: placing it on other nodes would silently drop the one it asked for.
     pub fn listed_node_refusal<'n>(
         &self,
         nodes: impl IntoIterator<Item = &'n Node>,
+        reservations: &[Reservation],
+        now: DateTime<Utc>,
     ) -> Option<NodeRefusal> {
         if !self.nodelist_is_additive() {
             return None;
         }
-        nodes
-            .into_iter()
-            .filter(|node| self.is_listed(&node.name))
-            .find_map(|node| self.job.spec.node_refusal(node))
+        let listed = nodes.into_iter().filter(|node| self.is_listed(&node.name));
+        self.refusal_among(listed, reservations, now)
     }
 
     /// [`eligible`](Self::eligible) plus runtime state (schedulable,
@@ -778,14 +778,16 @@ mod tests {
 
     #[test]
     fn a_job_cannot_do_without_a_node_that_an_additive_list_names() {
-        let nodes = [virtual_node("k1"), node("n1"), node("n2")];
+        let mut elsewhere = virtual_node("k2");
+        elsewhere.partitions = vec!["other".into()];
+        let nodes = [virtual_node("k1"), elsewhere, node("n1"), node("n2")];
         let refusal = |nodelist: &str, num_nodes| {
             let job = salloc(JobSpec {
                 nodelist: Some(nodelist.into()),
                 num_nodes,
                 ..base_spec()
             });
-            NodePlacement::new(&job).listed_node_refusal(&nodes)
+            NodePlacement::new(&job).listed_node_refusal(&nodes, &[], Utc::now())
         };
         assert_eq!(
             refusal("k1", 2),
@@ -793,6 +795,7 @@ mod tests {
         );
         assert_eq!(refusal("n1", 2), None);
         assert_eq!(refusal("k1,n1", 1), None, "a pool can do without k1");
+        assert_eq!(refusal("k2", 2), None, "the partition leaves k2 out anyway");
     }
 
     #[test]

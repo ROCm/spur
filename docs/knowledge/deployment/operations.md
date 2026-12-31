@@ -78,8 +78,10 @@ they share the WAL schema.
   failing check drains the node.
 - Only responding nodes in `Idle`, `Allocated`, or `Mixed` are checked
   (`node_off_limits_for_health`); down, drained, and not-responding nodes are
-  skipped. So are K8s virtual nodes, whose agent would refuse a job that has no
-  SpurJob.
+  skipped.
+- K8s virtual nodes are never checked, since their agent refuses a job that has
+  no SpurJob. The pass cancels a check that an older controller left on one, and
+  resumes one that was drained for a check without waiting for it to empty.
 
 ## K8s operator deployment
 

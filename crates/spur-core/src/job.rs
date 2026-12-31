@@ -901,8 +901,8 @@ pub struct JobSpec {
     #[serde(default)]
     pub k8s: Option<crate::k8s_job::K8sJobSpec>,
 
-    /// Who submitted the job. `None` if the submitter, or the controller that stored the job,
-    /// predates the field.
+    /// Who submitted the job. `None` if the submitter did not say, or if the controller that stored
+    /// the job predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<JobOrigin>,
 }

@@ -11,12 +11,14 @@ GPU resolution and environment variables are in `../devices/gpu-discovery.md`.
 - How a job launches is its `LaunchKind`, derived from the spec (`JobSpec::launch_kind`,
   `LaunchFlags::kind`) and never stored, so the Raft log and the wire carry only the flags.
   Each decision that depends on it is one method with an exhaustive match: on `LaunchKind`
-  when the kind alone decides, and on `Job` when it also depends on how the run was dispatched
+  when the kind alone decides, on `JobSpec` when it also depends on who submitted the job, and on
+  `Job` when it also depends on how the run was dispatched
   (`Job.srun_step_dispatch`, read as "dispatched as an allocation"). Callers ask those methods
   instead of reading `srun_job`, `interactive`, `pty` or `srun_step_dispatch`
   (`scripts/check-launch-kind.sh` rejects such reads), so a change to one decision reaches
   every launch path at once. Only srun's fallback dispatch to virtual nodes, in
-  `process_assignment_inner`, tests the kind inline: no other path shares it.
+  `process_assignment_inner`, tests the kind inline: no other path shares it. No new run reaches
+  it, since the scheduler gives an srun only native nodes.
 - A decision that a cluster request changes reads `JobSpec.k8s` where it is made. Neither a
   method nor the flag check covers those; the contract's cluster columns keep them consistent.
 - What each kind does is stated once, in `launch_contract.rs`. A new kind-dependent behavior

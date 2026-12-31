@@ -674,7 +674,9 @@ impl BackfillScheduler {
                     .any(|n| placement.is_listed(&n.name) && handoffs.hides(job, &n.name))
         };
 
-        if placement.listed_node_refusal(nodes).is_some()
+        if placement
+            .listed_node_refusal(nodes, reservations, now)
+            .is_some()
             || placement.additive_listed_node_unavailable(
                 nodes.iter(),
                 reservations,

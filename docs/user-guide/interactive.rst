@@ -406,8 +406,9 @@ Limitations:
 - Under JWT authentication the shell on the node does not inherit
   ``$SPUR_AUTH_TOKEN``, so ``srun`` from it reads ``~/.spur/token``, which must
   be readable on the node. ``[auth] plugin = "spur"`` needs no token.
-- Nodes managed through Kubernetes do not support interactive terminals, so
-  ``salloc`` reports the error and releases the allocation.
+- Nodes managed by the Kubernetes operator never hold an allocation. ``salloc``
+  and ``srun`` wait for other nodes, and are refused if their ``--nodelist``
+  leaves too few of those.
 - The shell is the allocation's lifetime. If ``salloc`` cannot keep or regain
   its session (for example the first node's ``spurd`` is down for longer than
   ``salloc``'s reconnect attempts), it releases the allocation. With the shell

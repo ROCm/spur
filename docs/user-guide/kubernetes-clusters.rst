@@ -16,8 +16,8 @@ Before you submit, you need:
 - Whole nodes. A cluster job must use ``--exclusive``.
 - Enough nodes whose ``spurd`` supports cluster jobs and runs as root. Spur
   places the job only on such nodes. It waits with a reason saying so while there
-  are too few, or while one that it names with ``--nodelist`` is not such a node,
-  and starts by itself once an administrator has fixed the agents.
+  are too few, or while it needs one from its ``--nodelist`` that is not such a
+  node, and starts by itself once an administrator has fixed the agents.
 - ``kubectl``, to use the cluster. Your script runs on the job's nodes. To use the
   cluster from another machine, that machine must reach the control-plane node
   on port 6443.

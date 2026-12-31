@@ -276,12 +276,13 @@ message GpuRequest {
   string gpu_type = 2;
 }
 
-// Who submitted a job. The controller records a verified caller as a client, since no credential
-// identifies the Kubernetes operator yet. An unverified caller keeps its claim, as it keeps its user.
+// Who submitted a job. Set JOB_ORIGIN_CLIENT: without it, a job that has no script may be placed on
+// a node of the Kubernetes operator, which launches only SpurJobs. The controller records a caller
+// with a credential as a client, since no credential identifies the operator yet.
 enum JobOrigin {
-  JOB_ORIGIN_UNSPECIFIED = 0;  // The submitter predates the field.
+  JOB_ORIGIN_UNSPECIFIED = 0;  // Not given, as by a client that predates the field.
   JOB_ORIGIN_CLIENT = 1;
-  JOB_ORIGIN_K8S_OPERATOR = 2;
+  JOB_ORIGIN_K8S_OPERATOR = 2;  // For the operator only, which submits SpurJobs.
 }
 
 message JobSpec {

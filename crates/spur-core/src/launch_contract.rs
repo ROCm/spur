@@ -158,10 +158,9 @@ impl Column {
             .collect()
     }
 
-    /// The smallest spec of this column: one task on one node, a script that launches no steps
-    /// (a workload runs `argv` instead, and is a SpurJob's), and for a cluster column a
-    /// one-control-plane cluster on whole nodes. Tests set the owner and whatever else their case
-    /// needs.
+    /// The smallest spec of this column: one task on one node, a script that launches no steps (a
+    /// workload is a SpurJob's `argv` instead), and for a cluster column one control plane on whole
+    /// nodes. Tests set the owner and whatever else their case needs.
     pub fn reference_spec(self) -> JobSpec {
         let mut spec = JobSpec {
             name: "reference".into(),

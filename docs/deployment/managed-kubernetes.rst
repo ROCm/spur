@@ -566,8 +566,8 @@ Cluster job prerequisites
 - A cluster job runs only on nodes whose ``spurd`` supports cluster jobs and
   runs as root: k0s needs root, and the kubeconfig is installed owned by the
   job's user. The scheduler keeps the job off every other node. While there are
-  too few such nodes, or ``--nodelist`` asks for more nodes than it names and one
-  of those is not such a node, the job stays pending with this reason:
+  too few such nodes, or while the job needs one from its ``--nodelist`` that is
+  not such a node, it stays pending with this reason:
 
   .. code-block:: text
 

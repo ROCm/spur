@@ -174,8 +174,8 @@ None of these applies under `mode = "required"`:
   create partitions, manage nodes, issue tokens, and reconfigure the cluster.
 - `bind_job_spec` leaves the spec as sent, so a client can submit as any
   user, uid, and gid, and can claim to be the Kubernetes operator. That claim
-  gains nothing: the operator's virtual agent launches only a job it has a
-  SpurJob for.
+  launches nothing: the operator's virtual agent looks up a SpurJob for every
+  job. Until it refuses the launch, the job takes capacity on its node.
 - `read_scope` returns `ReadScope::All`, so `private_data` restricts only
   identified non-operator users.
 - `check_job_caller` falls back to matching the claimed username, or a

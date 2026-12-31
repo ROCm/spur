@@ -4251,15 +4251,9 @@ impl ClusterManager {
         // node (e.g. a fast GPU probe + a slow fabric probe) are not counted
         // twice: the node is already exclusively occupied by the first check, so
         // a second check for it doesn't widen the blast radius.
-        //
-        // Virtual nodes do not count: a check that an older controller sent to one waits for good.
-        let virtual_nodes = nodes.iter().filter(|n| n.is_kubernetes());
-        let checked = nodes.len() - virtual_nodes.clone().count();
-        let cap = config.health.concurrency_cap(checked);
+        let native_nodes = nodes.iter().filter(|n| !n.is_kubernetes()).count();
+        let cap = config.health.concurrency_cap(native_nodes);
         let mut active_nodes: HashSet<String> = self.health_active_node_names();
-        for node in virtual_nodes {
-            active_nodes.remove(&node.name);
-        }
 
         for (idx, check) in config.health.checks.iter().enumerate() {
             // Multi-node checks are rejected at config load (topology-aware
@@ -4278,8 +4272,9 @@ impl ClusterManager {
                 // A node we drained to make room for a starved check: resume it
                 // the moment it empties so the pending check dispatches. Driven
                 // off the durable drain reason, so it holds across a failover.
+                // A virtual node need not empty first: no check lands there.
                 if force_draining {
-                    if !self.node_has_running_jobs(&node.name) {
+                    if node.is_kubernetes() || !self.node_has_running_jobs(&node.name) {
                         if let Err(e) =
                             self.update_node_state(&node.name, NodeState::Idle, None, None)
                         {
@@ -4288,6 +4283,13 @@ impl ClusterManager {
                             self.scheduler_notify.notify_one();
                         }
                     }
+                    continue;
+                }
+
+                // A virtual node's agent refuses a job that has no SpurJob, so a check would
+                // wait there, and count as activity, for good. Older controllers sent some.
+                if node.is_kubernetes() {
+                    self.cancel_waiting_health_job(idx, &node.name);
                     continue;
                 }
 
@@ -4354,6 +4356,15 @@ impl ClusterManager {
             .cloned()
     }
 
+    fn cancel_waiting_health_job(&self, idx: usize, node: &str) {
+        let Some(check) = self.pending_health_job(idx, node) else {
+            return;
+        };
+        if let Err(e) = self.cancel_job_as_system(check.job_id) {
+            warn!(job_id = check.job_id, node, error = %e, "failed to cancel a health check that cannot run");
+        }
+    }
+
     /// How many distinct nodes currently have a non-terminal health-check job
     /// (pending or running). Read from the durable job store so the cap holds
     /// across a failover. A force-drained node still has its pending check, so
@@ -4376,11 +4387,9 @@ impl ClusterManager {
     /// one already drained (by an operator or a failed check), is off-limits —
     /// a failed check's drain is sticky until an operator resumes the node. So
     /// is a not-responding one: its check could not be placed, and a pending one
-    /// would only age into a force-drain of a node the leader cannot hear. A
-    /// Kubernetes virtual node could never run its check: no SpurJob is behind it.
+    /// would only age into a force-drain of a node the leader cannot hear.
     fn node_off_limits_for_health(&self, node: &Node) -> bool {
-        node.is_kubernetes()
-            || node.not_responding
+        node.not_responding
             || !matches!(
                 node.state,
                 NodeState::Idle | NodeState::Allocated | NodeState::Mixed
@@ -9184,7 +9193,9 @@ impl ClusterManager {
 
             let needed = (job.spec.num_nodes as usize).max(1);
 
-            if let Some(refusal) = placement.listed_node_refusal(cluster_state.nodes) {
+            if let Some(refusal) =
+                placement.listed_node_refusal(cluster_state.nodes, cluster_state.reservations, now)
+            {
                 job_entry
                     .set_pending_reason_desc(PendingReason::BadConstraints, refusal.to_string());
                 continue;
@@ -9214,9 +9225,17 @@ impl ClusterManager {
                     .iter()
                     .filter(|n| placement.in_partition(n))
                     .count();
-                let refusal =
-                    placement.refusal_among(cluster_state.nodes, cluster_state.reservations, now);
-                if let Some(refusal) = refusal.filter(|_| needed <= partition_size) {
+                // The pass leaves out nodes on dispatch cooldown, which can take the job soon.
+                let enough_once_cooled = || {
+                    let nodes = self.nodes.read();
+                    let eligible =
+                        |n: &&Node| placement.eligible(n, cluster_state.reservations, now);
+                    nodes.values().filter(eligible).count() >= needed
+                };
+                let refusal = placement
+                    .refusal_among(cluster_state.nodes, cluster_state.reservations, now)
+                    .filter(|_| needed <= partition_size && !enough_once_cooled());
+                if let Some(refusal) = refusal {
                     job_entry.set_pending_reason_desc(
                         PendingReason::BadConstraints,
                         refusal.to_string(),
@@ -18284,27 +18303,60 @@ state = "UP"
         );
     }
 
-    /// The agent of a virtual node would refuse the check, which then waits and holds its place
-    /// under `max_unavailable` for good.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn health_checks_leave_virtual_nodes_out() {
+    async fn health_checks_go_to_native_nodes_only() {
+        // Half of the native nodes is one, half of all nodes would be two.
+        for (max_unavailable, checks) in [("0", 2), ("50%", 1)] {
+            let dir = TempDir::new().unwrap();
+            let mut config = config_with_checks(vec![health_check("/bin/true", 300)]);
+            config.health.max_unavailable = max_unavailable.into();
+            let cm = test_cluster_with_config(&dir, config).await;
+            for native in ["n1", "n2"] {
+                register_node(&cm, native, 8, 16000);
+            }
+            for virtual_node in ["k1", "k2"] {
+                register_virtual_node(&cm, virtual_node, 8, 16000);
+            }
+
+            cm.run_node_health_pass();
+            let checked = cm.health_active_node_names();
+            assert_eq!(checked.len(), checks, "{max_unavailable}: {checked:?}");
+            assert!(
+                checked.iter().all(|node| node.starts_with('n')),
+                "{max_unavailable}: {checked:?}"
+            );
+        }
+    }
+
+    /// What a controller that still checked virtual nodes can leave behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_health_pass_frees_virtual_nodes_from_older_checks() {
         let dir = TempDir::new().unwrap();
-        let mut config = config_with_checks(vec![health_check("/bin/true", 300)]);
+        let check = health_check("/bin/true", 300);
+        let mut config = config_with_checks(vec![check.clone()]);
         config.health.max_unavailable = "1".into();
         let cm = test_cluster_with_config(&dir, config).await;
-        register_virtual_node(&cm, "k1", 8, 16000);
-        // One that a controller without this rule left behind.
-        let left_behind = cm.get_node("k1").unwrap();
-        cm.submit_health_job(0, &health_check("/bin/true", 300), &left_behind)
+        register_node(&cm, "n1", 8, 16000);
+        for name in ["k1", "k2"] {
+            register_virtual_node(&cm, name, 8, 16000);
+        }
+        let waiting = cm
+            .submit_health_job(0, &check, &cm.get_node("k1").unwrap())
             .unwrap();
-        wait_for("the older check applied", || {
-            cm.pending_health_job(0, "k1").is_some()
+        run_on(&cm, basic_spec("long"), "k2");
+        let reason = format!("{HEALTH_FORCE_DRAIN_PREFIX}running overdue check /bin/true");
+        cm.drain_node("k2", Some(reason), None).unwrap();
+        wait_for("k2 drained", || {
+            cm.get_node("k2")
+                .is_some_and(|n| n.state == NodeState::Draining)
         });
 
         cm.run_node_health_pass();
-        assert_eq!(cm.get_jobs(&JobFilter::default()).len(), 1);
-
-        register_node(&cm, "n1", 8, 16000);
+        wait_for("k2 back in service beside its job", || {
+            cm.get_node("k2")
+                .is_some_and(|n| matches!(n.state, NodeState::Mixed | NodeState::Allocated))
+        });
+        settle(&cm, waiting, JobState::Cancelled);
         cm.run_node_health_pass();
         wait_for("n1 checked", || cm.pending_health_job(0, "n1").is_some());
     }
@@ -29398,16 +29450,21 @@ state = "UP"
         ]
     }
 
-    /// The job's reason after a pass that found it no placement on the cluster's nodes.
-    fn reason_when_unplaced(cm: &ClusterManager, job_id: JobId) -> (PendingReason, String) {
+    /// The job's reason after a pass that found it no placement on `nodes`.
+    fn reason_when_unplaced(
+        cm: &ClusterManager,
+        job_id: JobId,
+        nodes: &[Node],
+        reservations: &[Reservation],
+    ) -> (PendingReason, String) {
         let state = spur_sched::traits::ClusterState {
             fabric: None,
             preemption_handoffs: &HashMap::new(),
             busy_until: &HashMap::new(),
             partition_node_usage: &Default::default(),
-            nodes: &cm.get_nodes(),
+            nodes,
             partitions: &[],
-            reservations: &[],
+            reservations,
             topologies: &spur_core::topology::TopologySet::default(),
             script_placement_default: Default::default(),
         };
@@ -29434,10 +29491,41 @@ state = "UP"
                 },
             );
             assert_eq!(
-                reason_when_unplaced(&cm, id),
+                reason_when_unplaced(&cm, id, &cm.get_nodes(), &[]),
                 (PendingReason::BadConstraints, refusal.to_string()),
                 "{name}"
             );
+        }
+    }
+
+    /// A pass leaves out a node on dispatch cooldown, which takes the job once that is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_whose_node_is_cooling_down_is_not_told_that_nodes_refuse_it() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_node(&cm, "n1", 4, 8000);
+        register_virtual_node(&cm, "k1", 4, 8000);
+        let id = submit_and_wait(&cm, srun_spec("waits-for-n1"));
+        let in_the_pass = [cm.get_node("k1").unwrap()];
+        assert_eq!(
+            reason_when_unplaced(&cm, id, &in_the_pass, &[]).0,
+            PendingReason::Resources
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_refuses_a_node_list_of_nodes_that_refuse_the_job() {
+        let dir = TempDir::new().unwrap();
+        let cm = test_cluster(&dir).await;
+        register_virtual_node(&cm, "k1", 4, 8000);
+        for (spec, refusal) in jobs_virtual_nodes_refuse() {
+            let name = spec.name.clone();
+            let spec = JobSpec {
+                nodelist: Some("k1".into()),
+                ..spec
+            };
+            let err = cm.submit_job(spec).expect_err(&name);
+            assert_eq!(err.to_string(), refusal.to_string(), "{name}");
         }
     }
 
@@ -29449,7 +29537,7 @@ state = "UP"
         register_virtual_node(&cm, "k1", 4, 8000);
         let id = submit_and_wait(&cm, k8s_cluster_spec("dev", "dev"));
         assert_eq!(
-            reason_when_unplaced(&cm, id),
+            reason_when_unplaced(&cm, id, &cm.get_nodes(), &[]),
             (
                 PendingReason::BadConstraints,
                 NodeRefusal::NoClusterSupport.to_string()
@@ -29476,7 +29564,7 @@ state = "UP"
         register_virtual_node(&cm, "k1", 4, 8000);
 
         assert_eq!(
-            reason_when_unplaced(&cm, id),
+            reason_when_unplaced(&cm, id, &cm.get_nodes(), &[]),
             (
                 PendingReason::BadConstraints,
                 NodeRefusal::VirtualNodeRunsOnlySpurJobs.to_string()
@@ -29518,15 +29606,31 @@ state = "UP"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_window_on_native_nodes_shows_despite_an_idle_node_that_refuses_the_job() {
+    async fn an_idle_node_that_refuses_the_job_does_not_hide_maintenance_on_the_others() {
         let dir = TempDir::new().unwrap();
         let cm = test_cluster(&dir).await;
         register_node(&cm, "n1", 4, 8000);
         register_virtual_node(&cm, "k1", 4, 8000);
-        let job = cm
-            .get_job(submit_and_wait(&cm, srun_spec("fenced")))
-            .unwrap();
-        assert_eq!(job_candidate_node_names(&job, &cm.get_nodes()), ["n1"]);
+        let id = submit_and_wait(&cm, srun_spec("fenced"));
+        let now = Utc::now();
+        let maintenance = Reservation {
+            name: "maintenance".into(),
+            start_time: now + chrono::Duration::minutes(30),
+            end_time: now + chrono::Duration::hours(2),
+            nodes: vec!["n1".into()],
+            accounts: Vec::new(),
+            users: Vec::new(),
+            flags: spur_core::reservation::ReservationFlags {
+                maint: true,
+                ..Default::default()
+            },
+            owner: String::new(),
+            partition: None,
+        };
+        assert_eq!(
+            reason_when_unplaced(&cm, id, &cm.get_nodes(), &[maintenance]).0,
+            PendingReason::ReservedMaintenance
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

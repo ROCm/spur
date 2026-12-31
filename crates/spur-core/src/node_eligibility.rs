@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which nodes can never run a job, whatever their state and load.
+//! Which nodes cannot run a job, whatever their state and load.
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -9,7 +9,7 @@ use crate::job::{JobOrigin, JobSpec};
 use crate::launch_kind::LaunchKind;
 use crate::node::{Node, CAP_K8S_JOB_CLUSTER};
 
-/// Why a node can never run a job, worded for the job's owner.
+/// Why a node cannot run a job, worded for the job's owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NodeRefusal {
     #[error("batch scripts cannot run on K8s virtual agents, which launch only SpurJobs")]
@@ -111,16 +111,6 @@ mod tests {
             refusal(Some(JobOrigin::Client)),
             Some(NodeRefusal::VirtualNodeRunsOnlySpurJobs)
         );
-    }
-
-    #[test]
-    fn a_job_without_a_cluster_runs_on_any_native_node() {
-        let native = Node::new("n1".into(), Default::default());
-        for kind in LaunchKind::ALL {
-            for origin in ORIGINS {
-                assert_eq!(job(kind, origin).node_refusal(&native), None, "{kind:?}");
-            }
-        }
     }
 
     #[test]

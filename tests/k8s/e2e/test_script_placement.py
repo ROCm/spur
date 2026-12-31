@@ -93,12 +93,12 @@ class TestScriptPlacementOnK8s:
         assert "Submitted batch job" not in out, out
         assert not out.rstrip().endswith("exit=0"), out
 
-    @pytest.mark.parametrize("command", ["srun", "salloc"])
+    @pytest.mark.parametrize("command", ["srun {pin} true", "salloc {pin}"])
     def test_an_allocation_pinned_to_a_k8s_node_is_refused(self, cluster, command):
         nodes = _node_names(cluster)
         assert nodes, "needs a registered node"
 
-        out = _spur(cluster, f"{command} --nodelist={nodes[0]} true")
+        out = _spur(cluster, command.format(pin=f"--nodelist={nodes[0]}"))
 
         assert JOB_K8S_UNSUPPORTED in out, out
         assert not out.rstrip().endswith("exit=0"), out

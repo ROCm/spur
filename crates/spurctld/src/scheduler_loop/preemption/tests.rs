@@ -720,12 +720,20 @@ fn nothing_is_evicted_from_a_node_that_refuses_the_job() {
     // An older agent, which cannot run a job's cluster.
     let mut native = Fixture::new(4);
     native.hold(7, 4, 0, &[], true);
+    let mut capable = Fixture::new(4);
+    capable.hold(7, 4, 0, &[], true);
+    capable.nodes[0].capabilities = vec![spur_core::node::CAP_K8S_JOB_CLUSTER.into()];
     let mut virtual_node = Fixture::new(4);
     virtual_node.hold(7, 4, 0, &[], true);
     virtual_node.nodes[0].source = spur_core::node::NodeSource::Kubernetes {
         namespace: "spur".into(),
     };
     for column in Column::all() {
+        assert_eq!(
+            evicted_on(&capable, column.reference_spec()),
+            Some(HashSet::from([7])),
+            "{column:?}"
+        );
         for (node, refusal) in [
             (&virtual_node, BehaviorId::NeedsNativeNodes),
             (&native, BehaviorId::NeedsClusterCapableNodes),

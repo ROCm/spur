@@ -18,10 +18,11 @@ Jobs on Kubernetes operator nodes
 
 Nodes managed by the Kubernetes operator launch only SpurJobs. The scheduler
 already kept batch jobs off them (:ref:`upgrading-k8s-batch-jobs`) and now does
-the same for ``salloc`` and ``srun``. Such a job was placed there, refused at
-launch, and tried again. It now runs on native nodes, or waits with a reason that
-says so when there are too few. A ``--nodelist`` that leaves it too few native
-nodes is refused at submit.
+the same for ``salloc`` and ``srun``. Such a job was placed there and refused at
+launch until it was held with ``JobHoldMaxRequeue``. It now runs on native nodes,
+or waits with a reason that says so when there are too few. A ``--nodelist`` that
+leaves it too few native nodes is refused at submit. A job that is held already
+stays held until you release it.
 
 The same goes for a gRPC client that submits a command without a script. If it
 sends no credential, it has to set ``JobSpec.origin`` to ``JOB_ORIGIN_CLIENT``:
@@ -31,10 +32,10 @@ SpurJobs still run there, also those that were waiting during the upgrade and
 those of an operator that is not upgraded yet.
 
 ``[health]`` checks no longer go to these nodes. They never ran there, but each
-one took a place under ``max_unavailable``, and a node that stayed busy for
-``max_wait_secs`` was drained for it. Checks that an older controller left waiting
-stay in the queue: remove the jobs named ``_spur-health.<number>.<node>`` with
-``scancel``.
+such node took a place under ``max_unavailable``, and one that stayed busy for
+``max_wait_secs`` was drained. The controller cancels the checks that are still
+waiting there and puts a node drained for one back in service. A percentage in
+``max_unavailable`` now counts native nodes only.
 
 Nodes of a Kubernetes cluster job
 ---------------------------------
@@ -42,7 +43,7 @@ Nodes of a Kubernetes cluster job
 The scheduler now places a cluster job (``sbatch --k8s``) only on nodes whose
 ``spurd`` supports cluster jobs and runs as root. It used to pick any node, and a
 job that got another one went back to the queue, often for the same node. Users no
-longer have to exclude such nodes.
+longer have to exclude the other nodes.
 
 The reason of a job that waits because of this has changed. It used to name the
 nodes at fault. It now says what a node needs, and ``scontrol show node`` lists
