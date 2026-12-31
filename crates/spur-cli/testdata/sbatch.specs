@@ -5,6 +5,7 @@ sbatch
     name: "wrap"
     num_nodes: 1
     num_tasks: 1
+    origin: Client
     script: "#!/bin/sh\n# This script was created by sbatch --wrap.\n\nhostname\n"
     submit_line: "sbatch --test"
     uid: 1001

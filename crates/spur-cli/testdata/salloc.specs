@@ -6,6 +6,7 @@ salloc
     name: "interactive"
     num_nodes: 1
     num_tasks: 1
+    origin: Client
     script: "#!/bin/bash\nsleep infinity\n"
     submit_line: "salloc --test"
     time_limit: Some( Duration { seconds: 3600, nanos: 0, }, )

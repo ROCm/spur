@@ -26,8 +26,9 @@ use spur_core::config::{EnforcePartLimits, HealthCheck, NodeInventory, SlurmConf
 use spur_core::core_layout::{CoreLayout, NodeCoreSettings};
 use spur_core::end_reason::{Actor, CancelProvenance, LastRequeue, NodeFailure};
 use spur_core::job::{
-    effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobSpec, JobState,
-    NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome, DEFAULT_PRIORITY,
+    effective_gpus, effective_memory_mb, ClientEndRefusal, Job, JobId, JobOrigin, JobSpec,
+    JobState, NodeCompleteError, PendingReason, PreemptPending, TransitionOutcome,
+    DEFAULT_PRIORITY,
 };
 use spur_core::job_validate::{self, SpecError};
 use spur_core::k0s::{K0sClusterState, K8sJobCluster};
@@ -4405,6 +4406,7 @@ impl ClusterManager {
                     .timeout_secs
                     .clamp(1, MAX_TIME_LIMIT.num_seconds() as u64) as i64,
             )),
+            origin: Some(JobOrigin::Client),
             ..Default::default()
         };
         // Trusted internal submit: bypass the user-facing validation pipeline
@@ -17754,6 +17756,11 @@ state = "UP"
         assert_eq!(spec.nodelist.as_deref(), Some("n1"), "pinned to the node");
         assert_eq!(spec.uid, 65534, "runs as the unprivileged default identity");
         assert_eq!(spec.argv, vec!["/opt/nhc.sh".to_string()]);
+        assert_eq!(
+            spec.origin,
+            Some(JobOrigin::Client),
+            "no SpurJob is behind it"
+        );
         assert_eq!(
             spec.partition.as_deref(),
             Some("default"),

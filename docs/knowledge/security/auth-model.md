@@ -147,7 +147,10 @@ Role sources and their precedence are in `docs/admin-guide/rbac.rst`.
 - `bind_job_spec` overwrites spec `user`/`uid`/`gid` from a verified identity.
   JWT identities re-resolve uid/gid through NSS. Native identities set
   `trusted_unix`, so the verifier uses the mint-host uid/gid and skips NSS
-  re-resolution.
+  re-resolution. It also records the job as a client's (`JobSpec.origin`): the
+  Kubernetes operator presents no credential, so a verified caller is not the
+  operator. A credential that identifies the operator has to map to
+  `JobOrigin::K8sOperator` there.
 - `check_job_owner` has no bypass for an empty `user` or a literal `"root"`:
   only `is_internal`, derived from a verified identity, reaches jobs the caller
   does not own.
@@ -170,7 +173,9 @@ None of these applies under `mode = "required"`:
 - `require_admin` is open: any peer that reaches the controller port can
   create partitions, manage nodes, issue tokens, and reconfigure the cluster.
 - `bind_job_spec` leaves the spec as sent, so a client can submit as any
-  user, uid, and gid.
+  user, uid, and gid, and can claim to be the Kubernetes operator. That claim
+  gains nothing: the operator's virtual agent launches only a job it has a
+  SpurJob for.
 - `read_scope` returns `ReadScope::All`, so `private_data` restricts only
   identified non-operator users.
 - `check_job_caller` falls back to matching the claimed username, or a

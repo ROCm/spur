@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spur_core::config::{parse_time_limit, ConfigError};
 use spur_core::gpu_request::GpuRequest;
-use spur_core::job::JobSpec;
+use spur_core::job::{JobOrigin, JobSpec};
 use spur_core::job_request::{JobRequest, Memory, Sizing, Work};
 use spur_core::time_limit::MAX_TIME_LIMIT;
 
@@ -232,6 +232,7 @@ pub fn to_core_job_spec(spec: &SpurJobSpec, user: &str) -> Result<JobSpec, Confi
         host_ipc: spec.host_ipc,
         shm_size: spec.shm_size.clone(),
         extra_resources: spec.extra_resources.clone(),
+        origin: Some(JobOrigin::K8sOperator),
         ..Default::default()
     };
     Ok(request.build())
@@ -631,6 +632,7 @@ mod tests {
         // A SpurJob counts tasks per node, and always has a user and an image.
         reference.sizing.ntasks = None;
         reference.sizing.ntasks_per_node = Some(2);
+        reference.spec.origin = Some(JobOrigin::K8sOperator);
         reference.spec.user = "user".into();
         reference.spec.container_image = Some(spec.image.clone());
         assert_eq!(

@@ -4,7 +4,7 @@
 //! Builds a new job spec from what a submitter asked for, with the defaults every submitter shares
 //! and the stateless validator.
 
-use crate::job::JobSpec;
+use crate::job::{JobOrigin, JobSpec};
 use crate::job_validate::{validate, SpecError};
 
 /// The `sleep infinity` holder a salloc allocation runs on its nodes.
@@ -87,6 +87,8 @@ impl JobRequest {
         sizing.apply(&mut spec);
         apply_memory(memory, &mut spec);
         work.apply(&mut spec);
+        // Only the Kubernetes operator names another origin.
+        spec.origin.get_or_insert(JobOrigin::Client);
         spec
     }
 }
@@ -264,6 +266,18 @@ mod tests {
             assert_eq!(LaunchFlags::from(&spec).contradiction(), None, "{kind:?}");
             assert_eq!(spec.client_keepalive, kind.client_attached(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_request_is_a_clients_unless_its_submitter_says_otherwise() {
+        let built = |claim| {
+            let mut request = reference_request(batch());
+            request.spec.origin = claim;
+            request.build().origin
+        };
+        assert_eq!(built(None), Some(JobOrigin::Client));
+        let operator = Some(JobOrigin::K8sOperator);
+        assert_eq!(built(operator), operator);
     }
 
     #[test]

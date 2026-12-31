@@ -663,6 +663,16 @@ pub fn partition_tres_limit_desc(
     Some(desc)
 }
 
+/// Who submitted a job. Only the Kubernetes operator's virtual nodes care: they launch no jobs but
+/// the operator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobOrigin {
+    /// Anyone but the operator, the controller's own health checks included.
+    Client,
+    /// The Kubernetes operator, for a SpurJob.
+    K8sOperator,
+}
+
 /// Slurm `--switches=count[@time]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchRequest {
@@ -890,6 +900,11 @@ pub struct JobSpec {
     /// Present when the job is a Kubernetes cluster rather than a batch script.
     #[serde(default)]
     pub k8s: Option<crate::k8s_job::K8sJobSpec>,
+
+    /// Who submitted the job. `None` if the submitter, or the controller that stored the job,
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<JobOrigin>,
 }
 
 impl Default for JobSpec {
@@ -975,6 +990,7 @@ impl Default for JobSpec {
             client_keepalive: false,
             script_placement: None,
             k8s: None,
+            origin: None,
         }
     }
 }

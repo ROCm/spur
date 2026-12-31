@@ -276,6 +276,14 @@ message GpuRequest {
   string gpu_type = 2;
 }
 
+// Who submitted a job. The controller records a verified caller as a client, since no credential
+// identifies the Kubernetes operator yet. An unverified caller keeps its claim, as it keeps its user.
+enum JobOrigin {
+  JOB_ORIGIN_UNSPECIFIED = 0;  // The submitter predates the field.
+  JOB_ORIGIN_CLIENT = 1;
+  JOB_ORIGIN_K8S_OPERATOR = 2;
+}
+
 message JobSpec {
   string name = 1;
   string partition = 2;
@@ -404,6 +412,7 @@ message JobSpec {
   // limit) and the seconds to wait for it (absent = the controller's max_switch_wait).
   uint32 req_switch = 92;
   optional uint32 wait4switch = 93;
+  JobOrigin origin = 98;
 }
 
 message K8sClusterSpec {
